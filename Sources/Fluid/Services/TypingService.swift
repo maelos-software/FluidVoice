@@ -3,7 +3,13 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 
-final class TypingService {
+final class TypingService: @unchecked Sendable {
+
+    enum StreamingCapability {
+        case axSelectAndReplace  // kAXSelectedTextRangeAttribute + kAXSelectedTextAttribute both settable
+        case axValueRewrite      // kAXValueAttribute settable (full rewrite approach)
+        case cgEventOnly         // neither AX path works, must use backspace+retype
+    }
     // Logging toggle (off by default). Enable by setting env FLUID_TYPING_LOGS=1
     // or UserDefaults bool for key "enableTypingLogs".
     private static var isLoggingEnabled: Bool {
@@ -762,7 +768,8 @@ final class TypingService {
         return false
     }
 
-    private func getFocusedTextElement() -> AXUIElement? {
+    // internal for StreamingInsertionService access — calls blocking AX APIs, must be called from background thread
+    func getFocusedTextElement() -> AXUIElement? {
         let systemWideElement = AXUIElementCreateSystemWide()
         var focusedElement: CFTypeRef?
 
@@ -1175,5 +1182,222 @@ final class TypingService {
         keyDownEvent.post(tap: .cghidEventTap)
         usleep(2000) // Short delay between key down and up (2ms)
         keyUpEvent.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Streaming Insertion Primitives
+    //
+    // Dedicated primitives for streaming dictation. Intentionally separate from the
+    // `typeTextInstantly` pipeline: they NEVER use the clipboard, NEVER check
+    // `isCurrentlyTyping`, and are synchronous (blocking on the caller's thread).
+    // They are designed to be called from a serial background queue.
+
+    /// Replaces a UTF-16 range in the focused text element using Accessibility APIs.
+    /// Returns `true` on success, `false` if both the primary and fallback paths fail.
+    func streamingSelectAndReplace(
+        in element: AXUIElement,
+        range: CFRange,
+        with newText: String
+    ) -> Bool {
+        self.log("[StreamReplace] Starting: range=(\(range.location), \(range.length)) newText=\"\(String(newText.prefix(60)))\"")
+
+        // Clamp range to valid bounds (UTF-16 length via NSString)
+        var clampedRange = range
+        if let currentValue = self.getElementStringValue(element) {
+            let valueLength = (currentValue as NSString).length
+            clampedRange.location = max(0, min(clampedRange.location, valueLength))
+            clampedRange.length = max(0, min(clampedRange.length, valueLength - clampedRange.location))
+            self.log("[StreamReplace] Clamped range to (\(clampedRange.location), \(clampedRange.length)) (valueLength=\(valueLength))")
+        } else {
+            self.log("[StreamReplace] Could not read kAXValueAttribute, proceeding optimistically with provided range")
+        }
+
+        // Create AXValue for the range
+        var axRange = clampedRange
+        guard let rangeValue = AXValueCreate(.cfRange, &axRange) else {
+            self.log("[StreamReplace] ERROR: Failed to create AXValue for range")
+            return false
+        }
+
+        // Check if kAXSelectedTextRangeAttribute is settable
+        var settable: DarwinBoolean = false
+        let settableResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable)
+        self.log("[StreamReplace] kAXSelectedTextRangeAttribute settable=\(settable.boolValue) (result=\(settableResult.rawValue))")
+
+        if settableResult == .success, settable.boolValue {
+            // Primary path: select range, then replace selection
+            let selectResult = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+            self.log("[StreamReplace] Set kAXSelectedTextRangeAttribute result=\(selectResult.rawValue)")
+
+            if selectResult == .success {
+                let replaceResult = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, newText as CFString)
+                self.log("[StreamReplace] Set kAXSelectedTextAttribute result=\(replaceResult.rawValue)")
+
+                if replaceResult == .success {
+                    self.log("[StreamReplace] SUCCESS via select-and-replace")
+                    return true
+                }
+                self.log("[StreamReplace] Primary path failed at kAXSelectedTextAttribute, trying fallback")
+            } else {
+                self.log("[StreamReplace] Primary path failed at kAXSelectedTextRangeAttribute, trying fallback")
+            }
+        }
+
+        // Fallback path: read value, mutate in-memory, write back
+        self.log("[StreamReplace] Attempting fallback: read-modify-write via kAXValueAttribute")
+        guard let currentValue = self.getElementStringValue(element) else {
+            self.log("[StreamReplace] ERROR: Fallback failed — could not read kAXValueAttribute")
+            return false
+        }
+
+        // Re-clamp against the freshly-read value (it may have changed since the first read)
+        let fallbackValueLength = (currentValue as NSString).length
+        clampedRange.location = max(0, min(clampedRange.location, fallbackValueLength))
+        clampedRange.length = max(0, min(clampedRange.length, fallbackValueLength - clampedRange.location))
+
+        let mutable = NSMutableString(string: currentValue)
+        let nsRange = NSRange(location: clampedRange.location, length: clampedRange.length)
+        mutable.replaceCharacters(in: nsRange, with: newText)
+
+        let setResult = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, mutable as CFString)
+        guard setResult == .success else {
+            self.log("[StreamReplace] ERROR: Fallback failed — setting kAXValueAttribute error \(setResult.rawValue)")
+            return false
+        }
+
+        // Move cursor after inserted text (best-effort)
+        let insertedLen = (newText as NSString).length
+        var cursorRange = CFRange(location: clampedRange.location + insertedLen, length: 0)
+        if let cursorValue = AXValueCreate(.cfRange, &cursorRange) {
+            let cursorResult = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, cursorValue)
+            self.log("[StreamReplace] Set cursor position result=\(cursorResult.rawValue)")
+        }
+
+        self.log("[StreamReplace] SUCCESS via read-modify-write fallback")
+        return true
+    }
+
+    /// Sends `count` backspace key events via CGEvent.
+    /// Posts to `targetPID` if provided, otherwise via HID event tap.
+    /// Returns `true` on success, `false` if CGEvent creation fails.
+    func streamingSendBackspaces(count: Int, targetPID: pid_t?) -> Bool {
+        guard count > 0 else { return true }
+
+        self.log("[StreamReplace] Sending \(count) backspaces (targetPID=\(targetPID.map(String.init) ?? "nil"))")
+
+        for i in 0..<count {
+            guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: false)
+            else {
+                self.log("[StreamReplace] ERROR: Failed to create backspace CGEvent at index \(i)")
+                return false
+            }
+
+            if let pid = targetPID {
+                keyDown.postToPid(pid)
+                usleep(2000) // 2ms between keyDown and keyUp (matches existing CGEvent pattern)
+                keyUp.postToPid(pid)
+            } else {
+                keyDown.post(tap: .cghidEventTap)
+                usleep(2000)
+                keyUp.post(tap: .cghidEventTap)
+            }
+
+            usleep(1500) // 1.5ms between each backspace
+        }
+
+        usleep(3000) // 3ms settle time after all backspaces
+        self.log("[StreamReplace] Backspaces completed")
+        return true
+    }
+
+    /// Inserts text via CGEvent unicode string payload.
+    /// Splits into chunks of `cgEventUnicodeLimit` (200) for longer text.
+    /// Posts to `targetPID` if provided, otherwise via HID event tap.
+    /// Returns `true` on success, `false` if CGEvent creation fails.
+    func streamingInsertText(_ text: String, targetPID: pid_t?) -> Bool {
+        let utf16Array = Array(text.utf16)
+        guard !utf16Array.isEmpty else { return true }
+
+        self.log("[StreamReplace] Inserting \(utf16Array.count) UTF-16 units (targetPID=\(targetPID.map(String.init) ?? "nil"))")
+
+        let chunkSize = Self.cgEventUnicodeLimit
+        var offset = 0
+
+        while offset < utf16Array.count {
+            let end = min(offset + chunkSize, utf16Array.count)
+            let chunk = Array(utf16Array[offset..<end])
+
+            guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+            else {
+                self.log("[StreamReplace] ERROR: Failed to create CGEvent for text chunk at offset \(offset)")
+                return false
+            }
+
+            keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+            keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+
+            if let pid = targetPID {
+                keyDown.postToPid(pid)
+                usleep(2000)
+                keyUp.postToPid(pid)
+            } else {
+                keyDown.post(tap: .cghidEventTap)
+                usleep(2000)
+                keyUp.post(tap: .cghidEventTap)
+            }
+
+            offset = end
+
+            // 3ms delay between chunks (only if there are more chunks)
+            if offset < utf16Array.count {
+                usleep(3000)
+            }
+        }
+
+        self.log("[StreamReplace] Text insertion completed")
+        return true
+    }
+
+    /// Returns the current insertion point (cursor position and selection length) for the element.
+    /// Location is in UTF-16 units. Length is 0 for a bare cursor, >0 for a selection.
+    /// Returns `nil` if the AX query fails.
+    func getInsertionPoint(for element: AXUIElement) -> CFRange? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value)
+        guard result == .success, let value else { return nil }
+        guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+
+        var range = CFRange()
+        // Safe: CFGetTypeID check above guarantees this is an AXValue
+        let ok = AXValueGetValue(unsafeBitCast(value, to: AXValue.self), .cfRange, &range)
+        return ok ? range : nil
+    }
+
+    /// Probes which streaming text manipulation strategy the element supports.
+    func probeStreamingCapability(for element: AXUIElement) -> StreamingCapability {
+        var settable1: DarwinBoolean = false
+        var settable2: DarwinBoolean = false
+
+        let rangeResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable1)
+        let textResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable2)
+
+        self.log("[StreamReplace] Probe: kAXSelectedTextRangeAttribute settable=\(settable1.boolValue) (\(rangeResult.rawValue)), kAXSelectedTextAttribute settable=\(settable2.boolValue) (\(textResult.rawValue))")
+
+        if rangeResult == .success, settable1.boolValue,
+           textResult == .success, settable2.boolValue
+        {
+            return .axSelectAndReplace
+        }
+
+        var settable3: DarwinBoolean = false
+        let valueResult = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable3)
+        self.log("[StreamReplace] Probe: kAXValueAttribute settable=\(settable3.boolValue) (\(valueResult.rawValue))")
+
+        if valueResult == .success, settable3.boolValue {
+            return .axValueRewrite
+        }
+
+        return .cgEventOnly
     }
 }
