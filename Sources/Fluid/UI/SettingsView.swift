@@ -781,6 +781,7 @@ struct SettingsView: View {
                                     Divider().opacity(0.2)
 
                                     self.dictationStylePickerRow()
+                                    self.inputMethodPromptRow()
                                     Divider().opacity(0.2)
 
                                     self.optionToggleRow(
@@ -1689,6 +1690,34 @@ struct SettingsView: View {
                         .foregroundStyle(self.theme.palette.warning)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func inputMethodPromptRow() -> some View {
+        let installer = InputMethodInstaller.shared
+        let isLive = SettingsStore.shared.effectiveDictationStyle.isLive
+
+        if isLive && installer.isIMInstalled && !installer.isIMEnabled {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "keyboard.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable FluidVoice Input Method")
+                        .font(.body)
+                        .fontWeight(.medium)
+                    Text("For the best live dictation experience in all apps including terminals, enable the FluidVoice input method in Keyboard Settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Open Keyboard Settings") {
+                    installer.openInputSourceSettings()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 4)
         }
     }
 
