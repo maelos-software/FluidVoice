@@ -42,6 +42,7 @@ final class StreamingInsertionService: ObservableObject {
     // MARK: - Backend selection
     private var backend: InsertionBackend = .typingService
     private var imObservers: [NSObjectProtocol] = []
+    private var imTerminationObserver: NSObjectProtocol?
 
     // MARK: - Internal state
     private var subscriptions = Set<AnyCancellable>()
@@ -188,6 +189,24 @@ final class StreamingInsertionService: ObservableObject {
                 self.resumeInsertion()
             }
             imObservers.append(secureFieldClearedObserver)
+
+            // IM-06: observe IM crash — degrade gracefully, do NOT switch backend mid-session
+            imTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                guard let self, self.state == .streaming, self.backend == .inputMethod,
+                      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == FluidVoiceIMIPC.imBundleID else { return }
+                DebugLogger.shared.warning("IM process terminated during streaming — degrading to finalize", source: "StreamingInsertion")
+                // Marked text was committed by macOS when the IM crashed (deactivateServer/crash cleanup).
+                // Treat desiredText as committed and finalize.
+                self.appliedText = self.desiredText
+                self.state = .finalizing
+                self.subscriptions.removeAll()
+                self.removeIMObservers()
+            }
         } else {
             // TypingService backend: capture target element and probe capability on a background thread,
             // then subscribe to partial transcription updates on MainActor.
@@ -899,6 +918,10 @@ final class StreamingInsertionService: ObservableObject {
         audioLevelSubscription?.cancel()
         audioLevelSubscription = nil
         removeIMObservers()
+        if let obs = imTerminationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            imTerminationObserver = nil
+        }
         if backend == .inputMethod {
             clearIMPlist()
         }

@@ -14,6 +14,10 @@ class FluidVoiceInputController: IMKInputController {
     private var lastProcessedTimestamp: TimeInterval = 0
     private var secureInputPaused = false
 
+    // MARK: - Watchdog (IM-06: main app crash recovery)
+    private var watchdogTimer: DispatchSourceTimer?
+    private let watchdogStaleThreshold: TimeInterval = 30
+
     // MARK: - Recognized events
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -136,6 +140,20 @@ class FluidVoiceInputController: IMKInputController {
         // Set timestamp to current time to reject any stale plist data from prior sessions
         lastProcessedTimestamp = Date().timeIntervalSinceReferenceDate
         secureInputPaused = false
+
+        // IM-06 edge case 3: check secure input at dictation start
+        if IsSecureEventInputEnabled() {
+            secureInputPaused = true
+            DistributedNotificationCenter.default().postNotificationName(
+                FluidVoiceIMIPC.secureFieldDetected,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            NSLog("[FluidVoiceIM] Secure input detected at dictation start — pausing immediately")
+        }
+
+        startWatchdog()
         NSLog("[FluidVoiceIM] Dictation started")
     }
 
@@ -254,6 +272,7 @@ class FluidVoiceInputController: IMKInputController {
     }
 
     func dictationDidStop() {
+        cancelWatchdog()
         guard isDictating else { return }
         guard let client = self.client() as? IMKTextInput else {
             isDictating = false
@@ -290,6 +309,7 @@ class FluidVoiceInputController: IMKInputController {
     }
 
     func dictationDidCancel() {
+        cancelWatchdog()
         guard isDictating else { return }
         let client = self.client() as? IMKTextInput
         // Clear marked text without committing
@@ -301,6 +321,47 @@ class FluidVoiceInputController: IMKInputController {
         isDictating = false
         currentMarkedText = ""
         NSLog("[FluidVoiceIM] Dictation cancelled — cleared marked text")
+    }
+
+    // MARK: - Watchdog (IM-06: main app crash recovery)
+
+    private func startWatchdog() {
+        cancelWatchdog()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 10, repeating: 10)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isDictating else { return }
+            // Check plist timestamp staleness
+            let now = Date().timeIntervalSinceReferenceDate
+            if let state = NSDictionary(contentsOfFile: FluidVoiceIMIPC.plistPath),
+               let ts = state[FluidVoiceIMIPC.keyTimestamp] as? TimeInterval,
+               now - ts < self.watchdogStaleThreshold {
+                return // plist is fresh — main app is alive
+            }
+            // Stale or missing — main app likely crashed. Commit and reset.
+            NSLog("[FluidVoiceIM] Watchdog: plist stale (>30s) — committing marked text")
+            if !self.currentMarkedText.isEmpty, let client = self.client() as? IMKTextInput {
+                client.setMarkedText(
+                    NSAttributedString(string: ""),
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+                client.insertText(
+                    self.currentMarkedText,
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+            }
+            self.currentMarkedText = ""
+            self.isDictating = false
+            self.cancelWatchdog()
+        }
+        timer.resume()
+        watchdogTimer = timer
+    }
+
+    private func cancelWatchdog() {
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
     }
 
     // MARK: - Private helpers
