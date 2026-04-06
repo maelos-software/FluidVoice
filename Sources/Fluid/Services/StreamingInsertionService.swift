@@ -190,6 +190,18 @@ final class StreamingInsertionService: ObservableObject {
             }
             imObservers.append(secureFieldClearedObserver)
 
+            let cancelObserver = DistributedNotificationCenter.default().addObserver(
+                forName: FluidVoiceIMIPC.cancelRequested,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.state == .streaming else { return }
+                DebugLogger.shared.info("IM cancel requested (Escape key)", source: "StreamingInsertion")
+                // Post a local notification so ContentView can cancel the recording
+                NotificationCenter.default.post(name: Notification.Name("com.fluidvoice.im.localCancelRequest"), object: nil)
+            }
+            self.imObservers.append(cancelObserver)
+
             // IM-06: observe IM crash — degrade gracefully, do NOT switch backend mid-session
             imTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didTerminateApplicationNotification,
@@ -863,7 +875,7 @@ final class StreamingInsertionService: ObservableObject {
             return .typingService
         }
         let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDPtr).takeUnretainedValue() as String
-        if sourceID.contains(FluidVoiceIMIPC.imInputSourceID) {
+        if sourceID == FluidVoiceIMIPC.imInputSourceID {
             return .inputMethod
         }
         return .typingService

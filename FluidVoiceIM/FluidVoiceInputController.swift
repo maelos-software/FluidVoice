@@ -124,6 +124,12 @@ class FluidVoiceInputController: IMKInputController {
                     replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
                 )
             }
+            DistributedNotificationCenter.default().postNotificationName(
+                FluidVoiceIMIPC.clientDeactivated,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
             currentMarkedText = ""
         }
         if IMCoordinator.shared.activeController === self {
@@ -137,8 +143,7 @@ class FluidVoiceInputController: IMKInputController {
     func dictationDidStart() {
         isDictating = true
         currentMarkedText = ""
-        // Set timestamp to current time to reject any stale plist data from prior sessions
-        lastProcessedTimestamp = Date().timeIntervalSinceReferenceDate
+        lastProcessedTimestamp = 0
         secureInputPaused = false
 
         // IM-06 edge case 3: check secure input at dictation start
@@ -217,7 +222,7 @@ class FluidVoiceInputController: IMKInputController {
         // Update marked text with underline styling
         client.setMarkedText(
             styledMarkedText(text),
-            selectionRange: NSRange(location: text.count, length: 0),
+            selectionRange: NSRange(location: text.utf16.count, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
         )
         currentMarkedText = text
@@ -255,7 +260,7 @@ class FluidVoiceInputController: IMKInputController {
            !partialText.isEmpty {
             client.setMarkedText(
                 styledMarkedText(partialText),
-                selectionRange: NSRange(location: partialText.count, length: 0),
+                selectionRange: NSRange(location: partialText.utf16.count, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
             currentMarkedText = partialText
@@ -289,6 +294,20 @@ class FluidVoiceInputController: IMKInputController {
             )
             isDictating = false
             currentMarkedText = ""
+            return
+        }
+
+        if IsSecureEventInputEnabled() {
+            // Do NOT commit text into a secure field — just clear marked text
+            client.setMarkedText(
+                NSAttributedString(string: ""),
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            isDictating = false
+            currentMarkedText = ""
+            cancelWatchdog()
+            NSLog("[FluidVoiceIM] dictationDidStop — secure field, cleared without committing")
             return
         }
 

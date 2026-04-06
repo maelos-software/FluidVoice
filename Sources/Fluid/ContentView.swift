@@ -558,6 +558,18 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .settingsBackupDidRestore)) { _ in
             self.reloadSettingsStateAfterBackupRestore()
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("com.fluidvoice.im.localCancelRequest"))) { _ in
+            Task {
+                if self.appServices.streamingInsertion.state == .streaming
+                    || self.appServices.streamingInsertion.state == .preparing {
+                    await self.appServices.streamingInsertion.cancel()
+                }
+                if self.asr.isRunning {
+                    await self.asr.stopWithoutTranscription()
+                }
+                self.clearActiveRecordingMode()
+            }
+        }
         .toolbar {
             if !self.settings.shouldShowOnboarding {
                 ToolbarItem(placement: .primaryAction) {
