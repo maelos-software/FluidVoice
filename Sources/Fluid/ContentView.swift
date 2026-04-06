@@ -259,6 +259,9 @@ struct ContentView: View {
                 }
 
                 DebugLogger.shared.info("✅ Audio subsystems initialized", source: "ContentView")
+
+                // Auto-install FluidVoiceIM input method (runs on background queue, non-blocking)
+                InputMethodInstaller.shared.installOrUpdateAsync()
             }
 
             // Set up notch click callback for expanding command conversation
