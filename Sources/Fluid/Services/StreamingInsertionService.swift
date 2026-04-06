@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import ApplicationServices
+import Combine
 
 @MainActor
 final class StreamingInsertionService: ObservableObject {
@@ -26,6 +26,12 @@ final class StreamingInsertionService: ObservableObject {
 
     // MARK: - Dependencies
     private let typingService: TypingService
+
+    // MARK: - Sentence Pipeline (sentenceAI mode)
+    private var sentencePipeline: SentencePipelineService?
+    private var mode: InsertionMode = .raw
+    private var silenceStart: Date?
+    private var audioLevelSubscription: AnyCancellable?
 
     // MARK: - Internal state
     private var subscriptions = Set<AnyCancellable>()
@@ -60,14 +66,16 @@ final class StreamingInsertionService: ObservableObject {
     func start(
         subscribingTo partialTranscription: Published<String>.Publisher,
         targetPID: pid_t?,
-        mode: InsertionMode = .raw
+        mode: InsertionMode = .raw,
+        sentencePipeline: SentencePipelineService? = nil,
+        audioLevelPublisher: AnyPublisher<CGFloat, Never>? = nil
     ) {
         guard state == .idle else {
             print("[StreamingInsertion] start() called but state is \(state), ignoring")
             return
         }
 
-        print("[StreamingInsertion] Starting — transitioning to .preparing")
+        print("[StreamingInsertion] Starting — transitioning to .preparing, mode=\(mode)")
         state = .preparing
         desiredText = ""
         appliedText = ""
@@ -80,8 +88,35 @@ final class StreamingInsertionService: ObservableObject {
         lastSplitTime = nil
         lastInsertionTime = nil
         insertionPaused = false
+        self.mode = mode
+        self.sentencePipeline = nil
+        self.silenceStart = nil
+        self.audioLevelSubscription = nil
 
         self.targetPID = targetPID
+
+        // Wire sentence pipeline for sentenceAI mode
+        if mode == .sentenceAI, let pipeline = sentencePipeline {
+            self.sentencePipeline = pipeline
+            Task { [weak self] in
+                await pipeline.start { [weak self] enhancedFullText in
+                    // onSentenceEnhanced callback — dispatch to @MainActor for insertion
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .streaming else { return }
+                        self.handlePipelineTextUpdate(enhancedFullText)
+                    }
+                }
+            }
+
+            // Subscribe to audio levels for silence detection
+            if let audioPublisher = audioLevelPublisher {
+                self.audioLevelSubscription = audioPublisher
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] level in
+                        self?.handleAudioLevel(level)
+                    }
+            }
+        }
 
         // Capture target element and probe capability on a background thread,
         // then subscribe to partial transcription updates on MainActor.
@@ -145,6 +180,9 @@ final class StreamingInsertionService: ObservableObject {
         print("[StreamingInsertion] Transitioning to .finalizing")
         state = .finalizing
         subscriptions.removeAll()
+        audioLevelSubscription?.cancel()
+        audioLevelSubscription = nil
+        silenceStart = nil
 
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
@@ -236,6 +274,9 @@ final class StreamingInsertionService: ObservableObject {
         print("[StreamingInsertion] Transitioning to .cancelling")
         state = .cancelling
         subscriptions.removeAll()
+        audioLevelSubscription?.cancel()
+        audioLevelSubscription = nil
+        silenceStart = nil
 
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
@@ -269,6 +310,10 @@ final class StreamingInsertionService: ObservableObject {
             }
         }
 
+        // Clean up sentence pipeline (if active) before resetting
+        if let pipeline = sentencePipeline {
+            await pipeline.reset()
+        }
         print("[StreamingInsertion] cancel() complete — resetting")
         reset()
     }
@@ -307,17 +352,66 @@ final class StreamingInsertionService: ObservableObject {
 
         lastFullTranscription = newText
 
-        // Extract the segment text by removing the committed prefix
-        let segmentText: String
-        if committedPrefix.isEmpty {
-            segmentText = newText
-        } else if newText.hasPrefix(committedPrefix) {
-            segmentText = String(newText.dropFirst(committedPrefix.count))
-        } else {
-            // Prefix diverged — find common prefix length (Character/grapheme cluster level)
-            let commonLen = zip(committedPrefix, newText).prefix(while: { $0 == $1 }).count
-            segmentText = String(newText.dropFirst(commonLen))
+        // In sentenceAI mode, route through the pipeline
+        if mode == .sentenceAI, let pipeline = sentencePipeline {
+            Task { [weak self] in
+                // Feed the full transcription to the pipeline
+                await pipeline.feedTranscription(newText)
+                // Get the pipeline's reconstructed text (enhanced sentences + raw tail)
+                let pipelineText = await pipeline.getFullText()
+                await MainActor.run { [weak self] in
+                    guard let self, self.state == .streaming || self.state == .finalizing else { return }
+                    self.handlePipelineTextUpdate(pipelineText)
+                }
+            }
+            return
         }
+
+        // Raw mode: insert transcription as-is
+        insertSegmentText(fromFullText: newText)
+    }
+
+    /// Called when the sentence pipeline produces updated text (from feedTranscription or onSentenceEnhanced).
+    private func handlePipelineTextUpdate(_ pipelineFullText: String) {
+        guard state == .streaming || state == .finalizing else { return }
+
+        // Extract the segment text by removing the committed prefix
+        let segmentText = extractSegmentText(from: pipelineFullText)
+
+        guard segmentText != desiredText else { return }
+
+        desiredText = segmentText
+
+        guard !insertionPaused else {
+            // Store the raw transcription (not pipeline text) so drain goes through the pipeline again
+            pendingText = lastFullTranscription
+            return
+        }
+
+        // Coalesce: if an insertion is already in flight, store raw transcription for re-processing
+        if insertionTask != nil {
+            pendingText = lastFullTranscription
+            return
+        }
+
+        executeInsertion(segmentText)
+    }
+
+    /// Extract segment text from full text by removing the committed prefix.
+    private func extractSegmentText(from fullText: String) -> String {
+        if committedPrefix.isEmpty {
+            return fullText
+        } else if fullText.hasPrefix(committedPrefix) {
+            return String(fullText.dropFirst(committedPrefix.count))
+        } else {
+            let commonLen = zip(committedPrefix, fullText).prefix(while: { $0 == $1 }).count
+            return String(fullText.dropFirst(commonLen))
+        }
+    }
+
+    /// Raw-mode insertion path: extract segment from full transcription text and insert.
+    private func insertSegmentText(fromFullText newText: String) {
+        let segmentText = extractSegmentText(from: newText)
 
         guard segmentText != desiredText else { return }
 
@@ -335,6 +429,29 @@ final class StreamingInsertionService: ObservableObject {
         }
 
         executeInsertion(segmentText)
+    }
+
+    // MARK: - Silence Detection
+
+    private func handleAudioLevel(_ level: CGFloat) {
+        guard mode == .sentenceAI, let pipeline = sentencePipeline else { return }
+
+        let silenceThreshold: CGFloat = 0.01
+
+        if level < silenceThreshold {
+            // Audio is silent — track when silence started
+            if silenceStart == nil {
+                silenceStart = Date()
+            } else if let start = silenceStart {
+                let duration = Date().timeIntervalSince(start)
+                Task {
+                    await pipeline.feedSilenceDuration(duration)
+                }
+            }
+        } else {
+            // Audio is active — clear silence tracking
+            silenceStart = nil
+        }
     }
 
     private func executeInsertion(_ textToInsert: String) {
@@ -478,6 +595,13 @@ final class StreamingInsertionService: ObservableObject {
         needsRecapture = true
         lastSplitTime = Date()
 
+        // Reset sentence pipeline for the new segment
+        if let pipeline = sentencePipeline {
+            Task {
+                await pipeline.resetForNewSegment()
+            }
+        }
+
         print("[StreamingInsertion] Split #\(committedSegmentCount) complete — will recapture on next insertion")
     }
 
@@ -489,6 +613,8 @@ final class StreamingInsertionService: ObservableObject {
         insertionTask?.cancel()
         insertionTask = nil
         subscriptions.removeAll()
+        audioLevelSubscription?.cancel()
+        audioLevelSubscription = nil
 
         state = .idle
         desiredText = ""
@@ -507,5 +633,12 @@ final class StreamingInsertionService: ObservableObject {
         needsRecapture = false
         lastSplitTime = nil
         lastFullTranscription = ""
+        mode = .raw
+        // Fire-and-forget pipeline reset (safety net — explicit stop/cancel paths await this)
+        if let pipeline = sentencePipeline {
+            Task { await pipeline.reset() }
+        }
+        sentencePipeline = nil
+        silenceStart = nil
     }
 }

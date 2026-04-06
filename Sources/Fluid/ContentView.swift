@@ -2003,8 +2003,44 @@ struct ContentView: View {
             finalText = ASRService.applyGAAVFormatting(segmentFinalText)
             await self.appServices.streamingInsertion.replaceAllInsertedText(with: finalText)
 
-        case .liveAI, .liveSentenceAI:
-            // .liveSentenceAI treated as .liveAI for now (SD-09 will wire the sentence pipeline)
+        case .liveSentenceAI:
+            shouldUseAI = true
+            // Stop the sentence pipeline — awaits in-flight LLM tasks and returns fully enhanced text
+            NotchOverlayManager.shared.updateTranscriptionText("Refining...")
+            await Task.yield()
+
+            // Feed the final (higher-quality) ASR transcription to the pipeline for a last update
+            await self.appServices.sentencePipeline.feedTranscription(segmentFinalText)
+            let pipelineText = await self.appServices.sentencePipeline.stop()
+
+            if pipelineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Pipeline had nothing — fall back to raw segment text with AI cleanup
+                shouldUseAI = activeDictationSlot.map { DictationAIPostProcessingGate.isConfigured(for: $0) } ??
+                    DictationAIPostProcessingGate.isConfigured()
+                if shouldUseAI {
+                    let aiResult = await self.processTextWithAI(
+                        segmentFinalText,
+                        overrideSystemPrompt: promptOverride,
+                        dictationSlot: activeDictationSlot
+                    )
+                    finalText = aiResult.hasPrefix("Error:")
+                        ? ASRService.applyGAAVFormatting(segmentFinalText)
+                        : ASRService.applyGAAVFormatting(aiResult)
+                } else {
+                    finalText = ASRService.applyGAAVFormatting(segmentFinalText)
+                }
+            } else {
+                // Pipeline text contains enhanced sentences + raw pending tail.
+                // Apply GAAV formatting to the whole thing.
+                finalText = ASRService.applyGAAVFormatting(pipelineText)
+            }
+
+            await self.appServices.streamingInsertion.replaceAllInsertedText(with: finalText)
+
+            // Full reset of the pipeline for next session
+            await self.appServices.sentencePipeline.reset()
+
+        case .liveAI:
             shouldUseAI = activeDictationSlot.map { DictationAIPostProcessingGate.isConfigured(for: $0) } ??
                 DictationAIPostProcessingGate.isConfigured()
 
@@ -2477,9 +2513,14 @@ struct ContentView: View {
 
             // Start streaming insertion for live dictation modes
             if SettingsStore.shared.effectiveDictationStyle.isLive {
+                let style = SettingsStore.shared.effectiveDictationStyle
+                let insertionMode: StreamingInsertionService.InsertionMode = style == .liveSentenceAI ? .sentenceAI : .raw
                 self.appServices.streamingInsertion.start(
                     subscribingTo: self.asr.$partialTranscription,
-                    targetPID: capturedPID
+                    targetPID: capturedPID,
+                    mode: insertionMode,
+                    sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
+                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
                 )
             }
         }
@@ -3021,9 +3062,14 @@ extension ContentView {
 
             // Start streaming insertion for live dictation modes
             if SettingsStore.shared.effectiveDictationStyle.isLive {
+                let style = SettingsStore.shared.effectiveDictationStyle
+                let insertionMode: StreamingInsertionService.InsertionMode = style == .liveSentenceAI ? .sentenceAI : .raw
                 self.appServices.streamingInsertion.start(
                     subscribingTo: self.asr.$partialTranscription,
-                    targetPID: capturedPID
+                    targetPID: capturedPID,
+                    mode: insertionMode,
+                    sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
+                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
                 )
             }
         }

@@ -76,6 +76,11 @@ final class AppServices: ObservableObject {
         StreamingInsertionService(typingService: self.streamingTypingService)
     }()
 
+    /// Sentence-level AI enhancement pipeline for `.liveSentenceAI` mode
+    lazy var sentencePipeline: SentencePipelineService = {
+        SentencePipelineService()
+    }()
+
     private var cancellables = Set<AnyCancellable>()
 
     private init() {
