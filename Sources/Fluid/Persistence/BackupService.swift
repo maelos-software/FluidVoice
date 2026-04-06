@@ -67,6 +67,7 @@ struct SettingsBackupPayload: Codable, Equatable {
     let selectedEditPromptID: String?
     let defaultDictationPromptOverride: String?
     let defaultEditPromptOverride: String?
+    let dictationStyle: SettingsStore.DictationStyle?
 }
 
 struct AppBackupDocument: Codable, Equatable {
