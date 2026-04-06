@@ -394,6 +394,14 @@ final class StreamingInsertionService: ObservableObject {
             return
         }
 
+        // Throttle: enforce minimum interval between insertions
+        if let lastTime = lastInsertionTime,
+           Date().timeIntervalSince(lastTime) < minimumInsertionInterval {
+            pendingText = lastFullTranscription
+            scheduleThrottledDrain()
+            return
+        }
+
         executeInsertion(segmentText)
     }
 
@@ -428,7 +436,28 @@ final class StreamingInsertionService: ObservableObject {
             return
         }
 
+        // Throttle: enforce minimum interval between insertions
+        if let lastTime = lastInsertionTime,
+           Date().timeIntervalSince(lastTime) < minimumInsertionInterval {
+            pendingText = newText
+            scheduleThrottledDrain()
+            return
+        }
+
         executeInsertion(segmentText)
+    }
+
+    /// Schedule a delayed drain so throttled text is never dropped.
+    private func scheduleThrottledDrain() {
+        let interval = minimumInsertionInterval
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            guard let self, self.state == .streaming || self.state == .finalizing else { return }
+            if let pending = self.pendingText {
+                self.pendingText = nil
+                self.handlePartialUpdate(pending)
+            }
+        }
     }
 
     // MARK: - Silence Detection
@@ -491,6 +520,40 @@ final class StreamingInsertionService: ObservableObject {
                     self.capability = newCap
                     self.needsRecapture = false
                     print("[StreamingInsertion] Recaptured target — anchor=\(currentAnchor), capability=\(newCap)")
+                }
+            }
+
+            // Step A.5: Check if target app is still focused
+            if let pid = targetPID {
+                let frontApp = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+                if frontApp?.processIdentifier != pid {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.insertionTask = nil
+                        self.pauseInsertion()
+                    }
+                    return  // skip this insertion, text is stored as pending
+                } else {
+                    let paused = await MainActor.run { [weak self] in self?.insertionPaused ?? false }
+                    if paused {
+                        // App regained focus — clear pause, recapture, and drain pending text
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            if self.insertionPaused {
+                                self.insertionPaused = false
+                                self.needsRecapture = true
+                                self.insertionTask = nil
+                                // Drain pending text to trigger insertion with recaptured element
+                                if let pending = self.pendingText {
+                                    self.pendingText = nil
+                                    self.handlePartialUpdate(pending)
+                                } else if !self.lastFullTranscription.isEmpty {
+                                    self.handlePartialUpdate(self.lastFullTranscription)
+                                }
+                            }
+                        }
+                        return  // let the drain handle the next insertion
+                    }
                 }
             }
 
