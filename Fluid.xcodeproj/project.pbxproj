@@ -19,6 +19,8 @@
 		7CE006BD2E80EBE600DDCCD6 /* AppUpdater in Frameworks */ = {isa = PBXBuildFile; productRef = 7CE006BC2E80EBE600DDCCD6 /* AppUpdater */; };
 		B8B9ABC32F83A00000000004 /* InputMethodKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B8B9ABC12F83A00000000002 /* InputMethodKit.framework */; };
 		B8B9ABC42F83A00000000005 /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B8B9ABC22F83A00000000003 /* Carbon.framework */; };
+		C0A1B0012FA2000000000001 /* StreamingDictationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1B0002FA2000000000001 /* StreamingDictationTests.swift */; };
+		C0A1B0032FA2000000000002 /* IMKitIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A1B0022FA2000000000002 /* IMKitIntegrationTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -41,6 +43,8 @@
 		B8B9ABB02F839901009BBF29 /* FluidVoiceIM.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FluidVoiceIM.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B8B9ABC12F83A00000000002 /* InputMethodKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = InputMethodKit.framework; path = System/Library/Frameworks/InputMethodKit.framework; sourceTree = SDKROOT; };
 		B8B9ABC22F83A00000000003 /* Carbon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Carbon.framework; path = System/Library/Frameworks/Carbon.framework; sourceTree = SDKROOT; };
+		C0A1B0002FA2000000000001 /* StreamingDictationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingDictationTests.swift; sourceTree = "<group>"; };
+		C0A1B0022FA2000000000002 /* IMKitIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IMKitIntegrationTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -130,6 +134,8 @@
 				7CDB0A262F3C4D5600FB7CAD /* Helpers */,
 				7CDB0A272F3C4D5600FB7CAD /* Resources */,
 				7CDB0A292F3C4D5600FB7CAD /* DictationE2ETests.swift */,
+				C0A1B0022FA2000000000002 /* IMKitIntegrationTests.swift */,
+				C0A1B0002FA2000000000001 /* StreamingDictationTests.swift */,
 			);
 			path = FluidDictationIntegrationTests;
 			sourceTree = "<group>";
@@ -322,6 +328,8 @@
 			files = (
 				7CDB0A2E2F3C4D5600FB7CAD /* AudioFixtureLoader.swift in Sources */,
 				7CDB0A2D2F3C4D5600FB7CAD /* DictationE2ETests.swift in Sources */,
+				C0A1B0032FA2000000000002 /* IMKitIntegrationTests.swift in Sources */,
+				C0A1B0012FA2000000000001 /* StreamingDictationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
