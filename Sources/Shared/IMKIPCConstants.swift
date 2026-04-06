@@ -43,9 +43,13 @@ enum FluidVoiceIMIPC {
 
     // MARK: - Input source identification
 
-    /// Input source ID for TIS lookup (more reliable than bundle ID for IM detection).
+    /// Input source mode ID for TIS lookup. This is the mode ID from ComponentInputModeDict,
+    /// NOT the bundle ID. TIS reports modes, not top-level IM bundles.
+    static let imInputSourceModeID = "com.fluidvoice.inputmethod.Roman"
+
+    /// Top-level input source ID (the IM bundle, not a mode). Used for TIS registration.
     static let imInputSourceID = "com.fluidvoice.inputmethod"
 
-    /// Bundle identifier for the input method app.
+    /// Bundle identifier for the input method app. Used for process management (kill, detect).
     static let imBundleID = "com.fluidvoice.inputmethod"
 }

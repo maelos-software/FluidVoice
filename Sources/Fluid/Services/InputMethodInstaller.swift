@@ -19,34 +19,18 @@ final class InputMethodInstaller {
     }
 
     var isIMEnabled: Bool {
-        guard let sources = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] else {
-            return false
-        }
-        for source in sources {
-            guard let sourceIDPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { continue }
-            let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDPtr).takeUnretainedValue() as String
-            if sourceID == FluidVoiceIMIPC.imInputSourceID {
-                // Check if enabled
-                guard let enabledPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { continue }
-                let enabled = Unmanaged<CFBoolean>.fromOpaque(enabledPtr).takeUnretainedValue()
-                return CFBooleanGetValue(enabled)
-            }
-        }
-        return false
+        return findInputSource(for: FluidVoiceIMIPC.imInputSourceModeID, enabledOnly: false) != nil
     }
 
     var isIMActive: Bool {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return false }
         guard let sourceIDPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return false }
         let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDPtr).takeUnretainedValue() as String
-        return sourceID == FluidVoiceIMIPC.imInputSourceID
+        return sourceID == FluidVoiceIMIPC.imInputSourceModeID
     }
 
     // MARK: - Installation
 
-    /// Installs or updates FluidVoiceIM.app from the app bundle to ~/Library/Input Methods/.
-    /// Returns true on success.
-    /// Installs or updates FluidVoiceIM.app from the app bundle to ~/Library/Input Methods/.
     /// Runs entirely on a background queue to avoid blocking the main thread.
     func installOrUpdateAsync() {
         DispatchQueue.global(qos: .utility).async { [self] in
@@ -74,13 +58,11 @@ final class InputMethodInstaller {
 
         // Kill existing IM process before replacing
         killIMProcess()
-        // Wait for process to terminate (check with retry, not blocking sleep)
         for _ in 0..<10 {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: FluidVoiceIMIPC.imBundleID)
             if running.allSatisfy({ $0.isTerminated }) { break }
-            Thread.sleep(forTimeInterval: 0.1) // Background thread, safe to sleep
+            Thread.sleep(forTimeInterval: 0.1)
         }
-        // Force-terminate if still running
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: FluidVoiceIMIPC.imBundleID) {
             if !app.isTerminated { app.forceTerminate() }
         }
@@ -104,13 +86,27 @@ final class InputMethodInstaller {
             return false
         }
 
-        // Register with macOS
+        // Step 1: Register with macOS
         let url = URL(fileURLWithPath: imDestinationPath) as CFURL
-        let status = TISRegisterInputSource(url)
-        if status != noErr {
-            DebugLogger.shared.warning("TISRegisterInputSource failed with status \(status)", source: "InputMethodInstaller")
-            // Installation succeeded but registration failed — IM is on disk but macOS doesn't know about it
+        let regStatus = TISRegisterInputSource(url)
+        if regStatus != noErr {
+            DebugLogger.shared.warning("TISRegisterInputSource failed with status \(regStatus)", source: "InputMethodInstaller")
             return false
+        }
+        DebugLogger.shared.info("TISRegisterInputSource succeeded", source: "InputMethodInstaller")
+
+        // Step 2: Enable the input source (required on macOS 12+ per McBopomofo research)
+        // Query TIS to find the newly registered mode, then enable it
+        if let source = findInputSource(for: FluidVoiceIMIPC.imInputSourceModeID, enabledOnly: false) {
+            let enableStatus = TISEnableInputSource(source)
+            if enableStatus != noErr {
+                DebugLogger.shared.warning("TISEnableInputSource failed with status \(enableStatus)", source: "InputMethodInstaller")
+            } else {
+                DebugLogger.shared.info("TISEnableInputSource succeeded for \(FluidVoiceIMIPC.imInputSourceModeID)", source: "InputMethodInstaller")
+            }
+        } else {
+            // Mode not yet visible — may need logout/login for macOS to discover it
+            DebugLogger.shared.warning("Could not find input source mode after registration — may need logout/login", source: "InputMethodInstaller")
         }
 
         DebugLogger.shared.info("FluidVoiceIM installed/updated at \(imDestinationPath)", source: "InputMethodInstaller")
@@ -119,7 +115,6 @@ final class InputMethodInstaller {
 
     /// Opens System Settings to the Keyboard Input Sources pane.
     func openInputSourceSettings() {
-        // macOS 13+ (Ventura and later)
         if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
@@ -132,5 +127,20 @@ final class InputMethodInstaller {
         for app in apps {
             app.terminate()
         }
+    }
+
+    /// Find a TISInputSource by its source ID. Searches all sources (including disabled).
+    private func findInputSource(for sourceID: String, enabledOnly: Bool) -> TISInputSource? {
+        guard let sources = TISCreateInputSourceList(nil, !enabledOnly)?.takeRetainedValue() as? [TISInputSource] else {
+            return nil
+        }
+        for source in sources {
+            guard let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { continue }
+            let id = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+            if id == sourceID {
+                return source
+            }
+        }
+        return nil
     }
 }

@@ -875,7 +875,8 @@ final class StreamingInsertionService: ObservableObject {
             return .typingService
         }
         let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDPtr).takeUnretainedValue() as String
-        if sourceID == FluidVoiceIMIPC.imInputSourceID {
+        // Check against both the mode ID and the top-level IM source ID
+        if sourceID == FluidVoiceIMIPC.imInputSourceModeID || sourceID == FluidVoiceIMIPC.imInputSourceID {
             return .inputMethod
         }
         return .typingService
