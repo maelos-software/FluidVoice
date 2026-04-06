@@ -68,6 +68,14 @@ final class AppServices: ObservableObject {
         return service
     }
 
+    /// Dedicated TypingService for streaming insertion (separate from ASRService's instance)
+    private lazy var streamingTypingService = TypingService()
+
+    /// Streaming insertion service for live dictation modes
+    lazy var streamingInsertion: StreamingInsertionService = {
+        StreamingInsertionService(typingService: self.streamingTypingService)
+    }()
+
     private var cancellables = Set<AnyCancellable>()
 
     private init() {
