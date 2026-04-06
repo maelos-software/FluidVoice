@@ -780,6 +780,9 @@ struct SettingsView: View {
                                     }
                                     Divider().opacity(0.2)
 
+                                    self.dictationStylePickerRow()
+                                    Divider().opacity(0.2)
+
                                     self.optionToggleRow(
                                         title: "Save Transcription History",
                                         description: "Save transcriptions for stats tracking. Disable for privacy.",
@@ -1647,6 +1650,53 @@ struct SettingsView: View {
                 .tint(self.theme.palette.accent)
                 .labelsHidden()
         }
+    }
+
+    @ViewBuilder
+    private func dictationStylePickerRow() -> some View {
+        let aiConfigured = DictationAIPostProcessingGate.isProviderConfigured()
+        let isFallback = self.settings.effectiveDictationStyle != self.settings.dictationStyle
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Dictation Style")
+                        .font(.body)
+                    Text(self.settings.dictationStyle.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Picker("", selection: self.$settings.dictationStyle) {
+                    ForEach(SettingsStore.DictationStyle.allCases) { style in
+                        Text(self.dictationStyleOptionLabel(style, aiConfigured: aiConfigured))
+                            .tag(style)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 220, alignment: .trailing)
+            }
+
+            if isFallback {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(self.theme.palette.warning)
+                        .font(.caption)
+                    Text("Live modes require a streaming-capable model (e.g. Parakeet). Currently using \(self.settings.selectedSpeechModel.displayName).")
+                        .font(.caption)
+                        .foregroundStyle(self.theme.palette.warning)
+                }
+            }
+        }
+    }
+
+    private func dictationStyleOptionLabel(_ style: SettingsStore.DictationStyle, aiConfigured: Bool) -> String {
+        if style.usesAI && !aiConfigured {
+            return "\(style.displayName) (requires AI provider)"
+        }
+        return style.displayName
     }
 
     private func instructionsBox(

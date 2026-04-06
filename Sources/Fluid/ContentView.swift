@@ -89,6 +89,7 @@ struct ContentView: View {
     @State private var promptModeOverrideText: String? // System prompt text to use when in prompt mode
     @State private var activeDictationShortcutSlot: SettingsStore.DictationShortcutSlot? = nil
     @State private var activeRecordingMode: ActiveRecordingMode = .none
+    @State private var streamingDictationStartTime: Date? = nil
     @State private var isRecordingShortcut = false
     @State private var isRecordingPromptModeShortcut = false
     @State private var isRecordingCommandModeShortcut = false
@@ -495,8 +496,14 @@ struct ContentView: View {
                 self.isRecordingPromptModeShortcut = false
 
                 if self.activeRecordingMode == .promptMode {
-                    if self.asr.isRunning {
-                        Task { await self.asr.stopWithoutTranscription() }
+                    Task {
+                        let streamState = self.appServices.streamingInsertion.state
+                        if streamState == .streaming || streamState == .preparing {
+                            await self.appServices.streamingInsertion.cancel()
+                        }
+                        if self.asr.isRunning {
+                            await self.asr.stopWithoutTranscription()
+                        }
                     }
                     self.clearActiveRecordingMode()
                     self.menuBarManager.setOverlayMode(.dictation)
@@ -609,7 +616,13 @@ struct ContentView: View {
             }
         }
         .onDisappear {
-            Task { await self.asr.stopWithoutTranscription() }
+            Task {
+                let streamState = self.appServices.streamingInsertion.state
+                if streamState == .streaming || streamState == .preparing {
+                    await self.appServices.streamingInsertion.cancel()
+                }
+                await self.asr.stopWithoutTranscription()
+            }
             // Note: Overlay lifecycle is now managed by MenuBarManager
             // Note: NotchContentState handlers capture self (a struct value copy) and are
             // intentionally kept alive so the overlay remains fully functional when the
@@ -1662,6 +1675,22 @@ struct ContentView: View {
 
         self.clearActiveRecordingMode()
 
+        // MARK: Live dictation mode branch
+        // Check if streaming was actually started (not settings, which may have changed mid-recording)
+        let streamingState = self.appServices.streamingInsertion.state
+        if (streamingState == .streaming || streamingState == .preparing), !wasRewriteMode, !wasCommandMode {
+            let effectiveStyle = SettingsStore.shared.effectiveDictationStyle
+            await self.stopAndProcessLiveDictation(
+                effectiveStyle: effectiveStyle,
+                activeDictationSlot: activeDictationSlot,
+                promptOverride: promptOverride,
+                route: route
+            )
+            return
+        }
+
+        // MARK: Classic dictation mode (existing flow — unchanged)
+
         // Show "Transcribing..." state before calling stop() to keep overlay visible.
         // The asr.stop() call performs the final transcription which can take a moment
         // (especially for slower models like Whisper Medium/Large).
@@ -1907,6 +1936,261 @@ struct ContentView: View {
                 ]
             )
         }
+    }
+
+    // MARK: - Live Dictation Stop Handler
+
+    /// Handles the stop-and-finalize flow for live dictation modes (.liveRaw, .liveAI, .liveSentenceAI).
+    /// Text has already been streamed into the target field; this method finalizes the transcription,
+    /// optionally runs AI post-processing, and replaces the streamed text with the final result.
+    private func stopAndProcessLiveDictation(
+        effectiveStyle: SettingsStore.DictationStyle,
+        activeDictationSlot: SettingsStore.DictationShortcutSlot?,
+        promptOverride: String?,
+        route: DictationOutputRoute
+    ) async {
+        DebugLogger.shared.info("Live dictation stop — style=\(effectiveStyle.rawValue)", source: "ContentView")
+
+        // 1. Stop streaming insertion (waits for in-flight insertions to drain)
+        let streamedText = await self.appServices.streamingInsertion.stop()
+        DebugLogger.shared.debug("Streaming insertion stopped — applied \(streamedText.count) chars", source: "ContentView")
+
+        // 2. Show finalizing overlay
+        self.menuBarManager.setProcessing(true)
+        NotchOverlayManager.shared.updateTranscriptionText("Finalizing...")
+        await Task.yield()
+
+        // 3. Get the final transcription from ASR
+        let finalTranscription = await self.asr.stop()
+
+        // Restore focus to target app after ASR finalization (minimize user interference window)
+        await self.restoreFocusToRecordingTarget()
+
+        guard finalTranscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            DebugLogger.shared.debug("Live dictation: final transcription empty — removing streamed text", source: "ContentView")
+            // Remove any streamed text that was already inserted (fail-closed)
+            await self.appServices.streamingInsertion.replaceAllInsertedText(with: "")
+            NotchOverlayManager.shared.updateTranscriptionText("")
+            self.menuBarManager.setProcessing(false)
+            let emptyDuration: Double
+            if let startTime = self.streamingDictationStartTime {
+                emptyDuration = Date().timeIntervalSince(startTime)
+            } else {
+                emptyDuration = 0
+            }
+            AnalyticsService.shared.capture(
+                .streamingDictationCompleted,
+                properties: [
+                    "dictation_style": effectiveStyle.rawValue,
+                    "total_duration_bucket": AnalyticsBuckets.bucketSeconds(emptyDuration),
+                    "final_word_count_bucket": AnalyticsBuckets.bucketWords(0),
+                    "ai_correction_applied": false,
+                    "was_cancelled": true,
+                    "session_split_count": self.appServices.streamingInsertion.splitCount,
+                    "insertion_method": AnalyticsStreamingCapability(from: self.appServices.streamingInsertion.currentCapability).rawValue,
+                    "was_paused": self.appServices.streamingInsertion.wasPaused,
+                ]
+            )
+            self.streamingDictationStartTime = nil
+            self.appServices.streamingInsertion.reset()
+            return
+        }
+
+        // 4. Extract the current segment using prefix-matching against committed prefix
+        let committedPrefix = self.appServices.streamingInsertion.committedPrefix
+        let segmentFinalText: String
+        if committedPrefix.isEmpty {
+            segmentFinalText = finalTranscription
+        } else if finalTranscription.hasPrefix(committedPrefix) {
+            segmentFinalText = String(finalTranscription.dropFirst(committedPrefix.count))
+        } else {
+            let commonLen = zip(committedPrefix, finalTranscription).prefix(while: { $0 == $1 }).count
+            let matchQuality = Double(commonLen) / Double(max(committedPrefix.count, 1))
+            if matchQuality >= 0.5 {
+                segmentFinalText = String(finalTranscription.dropFirst(commonLen))
+            } else {
+                segmentFinalText = self.appServices.streamingInsertion.appliedText
+            }
+        }
+
+        // 5. Finalize based on dictation style
+        var finalText: String
+        let transcriptionModelInfo = self.currentTranscriptionModelInfo()
+        var shouldUseAI = false
+
+        switch effectiveStyle {
+        case .liveRaw:
+            // Apply GAAV formatting, then replace streamed text with the formatted final
+            finalText = ASRService.applyGAAVFormatting(segmentFinalText)
+            await self.appServices.streamingInsertion.replaceAllInsertedText(with: finalText)
+
+        case .liveSentenceAI:
+            shouldUseAI = true
+            // Stop the sentence pipeline — awaits in-flight LLM tasks and returns fully enhanced text
+            NotchOverlayManager.shared.updateTranscriptionText("Refining...")
+            await Task.yield()
+
+            // Feed the final (higher-quality) ASR transcription to the pipeline for a last update
+            await self.appServices.sentencePipeline.feedTranscription(segmentFinalText)
+            let pipelineText = await self.appServices.sentencePipeline.stop()
+
+            if pipelineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Pipeline had nothing — fall back to raw segment text with AI cleanup
+                shouldUseAI = activeDictationSlot.map { DictationAIPostProcessingGate.isConfigured(for: $0) } ??
+                    DictationAIPostProcessingGate.isConfigured()
+                if shouldUseAI {
+                    let aiResult = await self.processTextWithAI(
+                        segmentFinalText,
+                        overrideSystemPrompt: promptOverride,
+                        dictationSlot: activeDictationSlot
+                    )
+                    finalText = aiResult.hasPrefix("Error:")
+                        ? ASRService.applyGAAVFormatting(segmentFinalText)
+                        : ASRService.applyGAAVFormatting(aiResult)
+                } else {
+                    finalText = ASRService.applyGAAVFormatting(segmentFinalText)
+                }
+            } else {
+                // Pipeline text contains enhanced sentences + raw pending tail.
+                // Apply GAAV formatting to the whole thing.
+                finalText = ASRService.applyGAAVFormatting(pipelineText)
+            }
+
+            await self.appServices.streamingInsertion.replaceAllInsertedText(with: finalText)
+
+            // Full reset of the pipeline for next session
+            await self.appServices.sentencePipeline.reset()
+
+        case .liveAI:
+            shouldUseAI = activeDictationSlot.map { DictationAIPostProcessingGate.isConfigured(for: $0) } ??
+                DictationAIPostProcessingGate.isConfigured()
+
+            if shouldUseAI {
+                NotchOverlayManager.shared.updateTranscriptionText("Refining...")
+                await Task.yield()
+
+                let aiResult = await self.processTextWithAI(
+                    segmentFinalText,
+                    overrideSystemPrompt: promptOverride,
+                    dictationSlot: activeDictationSlot
+                )
+
+                // processTextWithAI returns "Error: ..." on failure (it doesn't throw)
+                if aiResult.hasPrefix("Error:") {
+                    DebugLogger.shared.warning("Live AI processing failed, falling back to raw text: \(aiResult)", source: "ContentView")
+                    finalText = ASRService.applyGAAVFormatting(segmentFinalText)
+                } else {
+                    finalText = ASRService.applyGAAVFormatting(aiResult)
+                }
+            } else {
+                finalText = ASRService.applyGAAVFormatting(segmentFinalText)
+            }
+            await self.appServices.streamingInsertion.replaceAllInsertedText(with: finalText)
+
+        case .classic:
+            // Should not reach here (guarded by caller), but handle gracefully
+            finalText = segmentFinalText
+        }
+
+        // 6. Clear overlay and processing state
+        NotchOverlayManager.shared.updateTranscriptionText("")
+        self.menuBarManager.setProcessing(false)
+
+        // 7. Update finalText on ASR for UI binding
+        self.asr.finalText = finalText
+
+        DebugLogger.shared.info("Live dictation finalized (chars: \(finalText.count), style: \(effectiveStyle.rawValue))", source: "ContentView")
+
+        // 8. Analytics
+        AnalyticsService.shared.capture(
+            .transcriptionCompleted,
+            properties: [
+                "mode": AnalyticsMode.dictation.rawValue,
+                "words_bucket": AnalyticsBuckets.bucketWords(AnalyticsBuckets.wordCount(in: finalText)),
+                "ai_used": shouldUseAI,
+                "ai_changed_text": segmentFinalText != finalText,
+                "transcription_provider": transcriptionModelInfo.provider,
+                "transcription_model": transcriptionModelInfo.model,
+                "dictation_style": effectiveStyle.rawValue,
+            ]
+        )
+
+        // 9. Persist outputs (clipboard, history) — text is already in the field, skip typing
+        let shouldPersistOutputs = route == .normal
+        if shouldPersistOutputs {
+            if SettingsStore.shared.saveTranscriptionHistory {
+                let appInfo = self.recordingAppInfo ?? self.getCurrentAppInfo()
+                TranscriptionHistoryStore.shared.addEntry(
+                    rawText: finalTranscription,
+                    processedText: finalText,
+                    appName: appInfo.name,
+                    windowTitle: appInfo.windowTitle
+                )
+            }
+
+            let frontmostApp = NSWorkspace.shared.frontmostApplication
+            let isFluidFrontmost = frontmostApp?.bundleIdentifier == Bundle.main.bundleIdentifier
+            if SettingsStore.shared.copyTranscriptionToClipboard, !isFluidFrontmost {
+                ClipboardService.copyToClipboard(finalText)
+                AnalyticsService.shared.capture(
+                    .outputDelivered,
+                    properties: [
+                        "mode": AnalyticsMode.dictation.rawValue,
+                        "method": AnalyticsOutputMethod.clipboard.rawValue,
+                    ]
+                )
+            }
+
+            // Text was delivered via streaming insertion — track as typed
+            AnalyticsService.shared.capture(
+                .outputDelivered,
+                properties: [
+                    "mode": AnalyticsMode.dictation.rawValue,
+                    "method": AnalyticsOutputMethod.typed.rawValue,
+                ]
+            )
+
+            let wordsBucket = AnalyticsBuckets.bucketWords(AnalyticsBuckets.wordCount(in: finalText))
+            let modelInfo = self.currentDictationAIModelInfo()
+            await PostTranscriptionEditTracker.shared.markTranscriptionCompleted(
+                mode: AnalyticsMode.dictation.rawValue,
+                outputMethod: AnalyticsOutputMethod.typed.rawValue,
+                wordsBucket: wordsBucket,
+                aiUsed: shouldUseAI,
+                aiModel: modelInfo.model,
+                aiProvider: modelInfo.provider
+            )
+        }
+
+        // 10. Streaming dictation completed analytics
+        let durationSeconds: Double
+        if let startTime = self.streamingDictationStartTime {
+            durationSeconds = Date().timeIntervalSince(startTime)
+        } else {
+            durationSeconds = 0
+        }
+        AnalyticsService.shared.capture(
+            .streamingDictationCompleted,
+            properties: [
+                "dictation_style": effectiveStyle.rawValue,
+                "total_duration_bucket": AnalyticsBuckets.bucketSeconds(durationSeconds),
+                "final_word_count_bucket": AnalyticsBuckets.bucketWords(AnalyticsBuckets.wordCount(in: finalText)),
+                "ai_correction_applied": shouldUseAI && segmentFinalText != finalText,
+                "was_cancelled": false,
+                "session_split_count": self.appServices.streamingInsertion.splitCount,
+                "capability": AnalyticsStreamingCapability(
+                    from: self.appServices.streamingInsertion.currentCapability
+                ).rawValue,
+                "insertion_method": AnalyticsStreamingCapability(from: self.appServices.streamingInsertion.currentCapability).rawValue,
+                "was_paused": self.appServices.streamingInsertion.wasPaused,
+            ]
+        )
+        self.streamingDictationStartTime = nil
+
+        // 11. Reset streaming service for next session
+        self.appServices.streamingInsertion.reset()
+
+        NotchOverlayManager.shared.hide()
     }
 
     private func currentDictationOutputRouteForHotkeyStop() -> DictationOutputRoute {
@@ -2269,8 +2553,30 @@ struct ContentView: View {
             TranscriptionSoundPlayer.shared.playStartSound()
         }
 
+        let capturedPID = NotchContentState.shared.recordingTargetPID
         Task {
             await self.asr.start()
+
+            // Start streaming insertion for live dictation modes
+            if SettingsStore.shared.effectiveDictationStyle.isLive {
+                let style = SettingsStore.shared.effectiveDictationStyle
+                let insertionMode: StreamingInsertionService.InsertionMode = style == .liveSentenceAI ? .sentenceAI : .raw
+                self.appServices.streamingInsertion.start(
+                    subscribingTo: self.asr.$partialTranscription,
+                    targetPID: capturedPID,
+                    mode: insertionMode,
+                    sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
+                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
+                )
+                self.streamingDictationStartTime = Date()
+                AnalyticsService.shared.capture(
+                    .streamingDictationStarted,
+                    properties: [
+                        "dictation_style": style.rawValue,
+                        "speech_model": SettingsStore.shared.selectedSpeechModel.rawValue,
+                    ]
+                )
+            }
         }
 
         // Pre-load model in background while recording (avoids 10s freeze on stop)
@@ -2590,7 +2896,15 @@ struct ContentView: View {
 
         if self.asr.isRunning {
             DebugLogger.shared.debug("Cancel shortcut: cancelling ASR recording", source: "ContentView")
-            Task { await self.asr.stopWithoutTranscription() }
+            // Cancel streaming insertion and ASR in the SAME Task to preserve ordering
+            Task {
+                // Cancel streaming insertion first (removes streamed text from the field)
+                let streamState = self.appServices.streamingInsertion.state
+                if streamState == .streaming || streamState == .preparing {
+                    await self.appServices.streamingInsertion.cancel()
+                }
+                await self.asr.stopWithoutTranscription()
+            }
             handled = true
         }
 
@@ -2796,8 +3110,31 @@ extension ContentView {
         if SettingsStore.shared.enableTranscriptionSounds {
             TranscriptionSoundPlayer.shared.playStartSound()
         }
+        let capturedPID = NotchContentState.shared.recordingTargetPID
         Task {
             await self.asr.start()
+
+            // Start streaming insertion for live dictation modes
+            if SettingsStore.shared.effectiveDictationStyle.isLive {
+                let style = SettingsStore.shared.effectiveDictationStyle
+                let insertionMode: StreamingInsertionService.InsertionMode = style == .liveSentenceAI ? .sentenceAI : .raw
+                self.appServices.streamingInsertion.start(
+                    subscribingTo: self.asr.$partialTranscription,
+                    targetPID: capturedPID,
+                    mode: insertionMode,
+                    sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
+                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil,
+                    promptOverride: self.promptModeOverrideText
+                )
+                self.streamingDictationStartTime = Date()
+                AnalyticsService.shared.capture(
+                    .streamingDictationStarted,
+                    properties: [
+                        "dictation_style": style.rawValue,
+                        "speech_model": SettingsStore.shared.selectedSpeechModel.rawValue,
+                    ]
+                )
+            }
         }
     }
 

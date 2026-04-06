@@ -1302,6 +1302,48 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    // MARK: - Dictation Style
+
+    enum DictationStyle: String, Codable, CaseIterable, Identifiable {
+        case classic = "classic"
+        case liveRaw = "live_raw"
+        case liveAI = "live_ai"
+        case liveSentenceAI = "live_sentence_ai"
+
+        var id: String { self.rawValue }
+
+        var displayName: String {
+            switch self {
+            case .classic: return "Classic"
+            case .liveRaw: return "Live"
+            case .liveAI: return "Live + AI Correction"
+            case .liveSentenceAI: return "Live + Sentence AI"
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .classic:
+                return "Record, then insert text after stopping. Original behavior."
+            case .liveRaw:
+                return "Text appears in real-time as you speak. No AI processing."
+            case .liveAI:
+                return "Text streams live, then AI corrects the full block when you stop."
+            case .liveSentenceAI:
+                return "Text streams live with AI correcting each sentence as you speak."
+            }
+        }
+
+        var isLive: Bool {
+            self != .classic
+        }
+
+        /// Whether this style uses live AI correction. Classic mode AI is controlled by `enableAIProcessing` separately.
+        var usesAI: Bool {
+            self == .liveAI || self == .liveSentenceAI
+        }
+    }
+
     // MARK: - Overlay Position
 
     /// Size options for the recording overlay
@@ -1346,6 +1388,31 @@ final class SettingsStore: ObservableObject {
             objectWillChange.send()
             self.defaults.set(newValue.rawValue, forKey: Keys.overlayPosition)
         }
+    }
+
+    var dictationStyle: DictationStyle {
+        get {
+            guard let raw = self.defaults.string(forKey: Keys.dictationStyle),
+                  let style = DictationStyle(rawValue: raw)
+            else {
+                return .classic
+            }
+            return style
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.rawValue, forKey: Keys.dictationStyle)
+        }
+    }
+
+    /// Returns the effective dictation style, gating live modes on model streaming capability.
+    /// If the selected speech model doesn't support streaming, falls back to `.classic`.
+    var effectiveDictationStyle: DictationStyle {
+        guard self.dictationStyle.isLive else { return self.dictationStyle }
+        guard self.selectedSpeechModel.supportsStreaming else {
+            return .classic
+        }
+        return self.dictationStyle
     }
 
     /// Vertical offset for the bottom overlay (distance from bottom of screen/dock)
@@ -2190,7 +2257,8 @@ final class SettingsStore: ObservableObject {
             dictationPromptOff: self.isDictationPromptOff,
             selectedEditPromptID: self.selectedEditPromptID,
             defaultDictationPromptOverride: self.defaultDictationPromptOverride,
-            defaultEditPromptOverride: self.defaultEditPromptOverride
+            defaultEditPromptOverride: self.defaultEditPromptOverride,
+            dictationStyle: self.dictationStyle
         )
     }
 
@@ -2265,6 +2333,9 @@ final class SettingsStore: ObservableObject {
         self.defaultEditPromptOverride = payload.defaultEditPromptOverride
         self.promptModeSelectedPromptID = payload.promptModeSelectedPromptID
         self.isSecondaryDictationPromptOff = payload.secondaryDictationPromptOff ?? false
+        if let dictationStyle = payload.dictationStyle {
+            self.dictationStyle = dictationStyle
+        }
         self.normalizePromptSelectionsIfNeeded()
     }
 
@@ -3578,6 +3649,9 @@ private extension SettingsStore {
         static let selectedSpeechModel = "SelectedSpeechModel"
         static let selectedCohereLanguage = "SelectedCohereLanguage"
         static let externalCoreMLArtifactsDirectories = "ExternalCoreMLArtifactsDirectories"
+
+        // Dictation Style
+        static let dictationStyle = "DictationStyle"
 
         // Overlay Position
         static let overlayPosition = "OverlayPosition"
