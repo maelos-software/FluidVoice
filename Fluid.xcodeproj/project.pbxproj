@@ -17,6 +17,8 @@
 		7CDB0A2F2F3C4D5600FB7CAD /* dictation_fixture.wav in Resources */ = {isa = PBXBuildFile; fileRef = 7CDB0A2B2F3C4D5600FB7CAD /* dictation_fixture.wav */; };
 		7CDB0A302F3C4D5600FB7CAD /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7CDB0A2C2F3C4D5600FB7CAD /* XCTest.framework */; };
 		7CE006BD2E80EBE600DDCCD6 /* AppUpdater in Frameworks */ = {isa = PBXBuildFile; productRef = 7CE006BC2E80EBE600DDCCD6 /* AppUpdater */; };
+		B8B9ABC32F83A00000000004 /* InputMethodKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B8B9ABC12F83A00000000002 /* InputMethodKit.framework */; };
+		B8B9ABC42F83A00000000005 /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B8B9ABC22F83A00000000003 /* Carbon.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -36,12 +38,25 @@
 		7CDB0A2A2F3C4D5600FB7CAD /* AudioFixtureLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFixtureLoader.swift; sourceTree = "<group>"; };
 		7CDB0A2B2F3C4D5600FB7CAD /* dictation_fixture.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = dictation_fixture.wav; sourceTree = "<group>"; };
 		7CDB0A2C2F3C4D5600FB7CAD /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
+		B8B9ABB02F839901009BBF29 /* FluidVoiceIM.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FluidVoiceIM.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B8B9ABC12F83A00000000002 /* InputMethodKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = InputMethodKit.framework; path = System/Library/Frameworks/InputMethodKit.framework; sourceTree = SDKROOT; };
+		B8B9ABC22F83A00000000003 /* Carbon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Carbon.framework; path = System/Library/Frameworks/Carbon.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		7C078D912E3B339200FB7CAC /* Sources/Fluid */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = Sources/Fluid;
+			sourceTree = "<group>";
+		};
+		B8B9ABB12F839901009BBF29 /* FluidVoiceIM */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = FluidVoiceIM;
+			sourceTree = "<group>";
+		};
+		B8B9ABC02F83A00000000001 /* Sources/Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources/Shared;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -68,6 +83,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B8B9ABAD2F839901009BBF29 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B8B9ABC32F83A00000000004 /* InputMethodKit.framework in Frameworks */,
+				B8B9ABC42F83A00000000005 /* Carbon.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -75,7 +99,9 @@
 			isa = PBXGroup;
 			children = (
 				7C078D912E3B339200FB7CAC /* Sources/Fluid */,
+				B8B9ABC02F83A00000000001 /* Sources/Shared */,
 				7CDB0A242F3C4D5600FB7CAD /* Tests */,
+				B8B9ABB12F839901009BBF29 /* FluidVoiceIM */,
 				7CDB0A282F3C4D5600FB7CAD /* Frameworks */,
 			);
 			sourceTree = "<group>";
@@ -85,6 +111,7 @@
 			children = (
 				7C078D8F2E3B339200FB7CAC /* FluidVoice Debug.app */,
 				7CDB0A202F3C4D5600FB7CAD /* FluidDictationIntegrationTests.xctest */,
+				B8B9ABB02F839901009BBF29 /* FluidVoiceIM.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -127,6 +154,8 @@
 			isa = PBXGroup;
 			children = (
 				7CDB0A2C2F3C4D5600FB7CAD /* XCTest.framework */,
+				B8B9ABC12F83A00000000002 /* InputMethodKit.framework */,
+				B8B9ABC22F83A00000000003 /* Carbon.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -148,6 +177,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				7C078D912E3B339200FB7CAC /* Sources/Fluid */,
+				B8B9ABC02F83A00000000001 /* Sources/Shared */,
 			);
 			name = fluid;
 			packageProductDependencies = (
@@ -180,6 +210,29 @@
 			productReference = 7CDB0A202F3C4D5600FB7CAD /* FluidDictationIntegrationTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		B8B9ABAF2F839901009BBF29 /* FluidVoiceIM */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B8B9ABBA2F839901009BBF29 /* Build configuration list for PBXNativeTarget "FluidVoiceIM" */;
+			buildPhases = (
+				B8B9ABAC2F839901009BBF29 /* Sources */,
+				B8B9ABAD2F839901009BBF29 /* Frameworks */,
+				B8B9ABAE2F839901009BBF29 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				B8B9ABB12F839901009BBF29 /* FluidVoiceIM */,
+				B8B9ABC02F83A00000000001 /* Sources/Shared */,
+			);
+			name = FluidVoiceIM;
+			packageProductDependencies = (
+			);
+			productName = FluidVoiceIM;
+			productReference = B8B9ABB02F839901009BBF29 /* FluidVoiceIM.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -187,7 +240,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
-				LastSwiftUpdateCheck = 2600;
+				LastSwiftUpdateCheck = 2640;
 				LastUpgradeCheck = 2600;
 				TargetAttributes = {
 					7C078D8E2E3B339200FB7CAC = {
@@ -195,6 +248,9 @@
 					};
 					7CDB0A1F2F3C4D5600FB7CAD = {
 						CreatedOnToolsVersion = 26.0;
+					};
+					B8B9ABAF2F839901009BBF29 = {
+						CreatedOnToolsVersion = 26.4;
 					};
 				};
 			};
@@ -222,6 +278,7 @@
 			targets = (
 				7C078D8E2E3B339200FB7CAC /* fluid */,
 				7CDB0A1F2F3C4D5600FB7CAD /* FluidDictationIntegrationTests */,
+				B8B9ABAF2F839901009BBF29 /* FluidVoiceIM */,
 			);
 		};
 /* End PBXProject section */
@@ -242,6 +299,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B8B9ABAE2F839901009BBF29 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -258,6 +322,13 @@
 			files = (
 				7CDB0A2E2F3C4D5600FB7CAD /* AudioFixtureLoader.swift in Sources */,
 				7CDB0A2D2F3C4D5600FB7CAD /* DictationE2ETests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B8B9ABAC2F839901009BBF29 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -554,6 +625,54 @@
 			};
 			name = Release;
 		};
+		B8B9ABB82F839901009BBF29 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = V4J43B279J;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FluidVoiceIM/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fluidvoice.inputmethod;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B8B9ABB92F839901009BBF29 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = V4J43B279J;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FluidVoiceIM/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fluidvoice.inputmethod;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -580,6 +699,15 @@
 			buildConfigurations = (
 				7CDB0A342F3C4D5600FB7CAD /* Debug */,
 				7CDB0A352F3C4D5600FB7CAD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B8B9ABBA2F839901009BBF29 /* Build configuration list for PBXNativeTarget "FluidVoiceIM" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B8B9ABB82F839901009BBF29 /* Debug */,
+				B8B9ABB92F839901009BBF29 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
