@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Combine
 
 @MainActor
@@ -19,6 +20,11 @@ final class StreamingInsertionService: ObservableObject {
         case sentenceAI    // route through SentencePipelineService
     }
 
+    enum InsertionBackend {
+        case typingService    // AX/CGEvent (existing fallback)
+        case inputMethod      // IMKit IPC (primary when IM is active)
+    }
+
     // MARK: - Published state
     @Published private(set) var state: State = .idle
     @Published private(set) var desiredText: String = ""
@@ -32,6 +38,10 @@ final class StreamingInsertionService: ObservableObject {
     private var mode: InsertionMode = .raw
     private var silenceStart: Date?
     private var audioLevelSubscription: AnyCancellable?
+
+    // MARK: - Backend selection
+    private var backend: InsertionBackend = .typingService
+    private var imObservers: [NSObjectProtocol] = []
 
     // MARK: - Internal state
     private var subscriptions = Set<AnyCancellable>()
@@ -99,6 +109,10 @@ final class StreamingInsertionService: ObservableObject {
 
         self.targetPID = targetPID
 
+        // Detect insertion backend
+        self.backend = detectInsertionBackend()
+        DebugLogger.shared.info("Selected backend: \(backend)", source: "StreamingInsertion")
+
         // Wire sentence pipeline for sentenceAI mode
         if mode == .sentenceAI, let pipeline = sentencePipeline {
             self.sentencePipeline = pipeline
@@ -107,7 +121,11 @@ final class StreamingInsertionService: ObservableObject {
                     // onSentenceEnhanced callback — dispatch to @MainActor for insertion
                     Task { @MainActor [weak self] in
                         guard let self, self.state == .streaming else { return }
-                        self.handlePipelineTextUpdate(enhancedFullText)
+                        if self.backend == .inputMethod {
+                            self.handlePipelineTextUpdateViaIM(enhancedFullText)
+                        } else {
+                            self.handlePipelineTextUpdate(enhancedFullText)
+                        }
                     }
                 }
             }
@@ -122,43 +140,93 @@ final class StreamingInsertionService: ObservableObject {
             }
         }
 
-        // Capture target element and probe capability on a background thread,
-        // then subscribe to partial transcription updates on MainActor.
-        let typingService = self.typingService
-        self.captureTask = Task.detached { [weak self] in
-            let element = typingService.getFocusedTextElement()
-            let insertionPoint = element.flatMap { typingService.getInsertionPoint(for: $0) }
-            let cap = element.flatMap { typingService.probeStreamingCapability(for: $0) } ?? .cgEventOnly
+        if backend == .inputMethod {
+            // IM backend: no AX capture needed — transition directly to streaming
+            state = .streaming
+            DebugLogger.shared.info("Transitioning to .streaming (IM backend)", source: "StreamingInsertion")
 
-            await MainActor.run { [weak self] in
-                guard let self, self.state == .preparing else { return }
+            // Notify IM that dictation has started
+            postIMNotification(FluidVoiceIMIPC.dictationStarted)
 
-                self.targetElement = element
-                self.insertionAnchor = insertionPoint?.location ?? 0
-                self.initialSelectionLength = insertionPoint?.length ?? 0
-                self.capability = cap
+            // Subscribe to partial transcription immediately (no deferred subscription)
+            partialTranscription
+                .removeDuplicates()
+                .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+                .sink { [weak self] newText in
+                    guard let self, self.state == .streaming else { return }
+                    self.handlePartialUpdate(newText)
+                }
+                .store(in: &self.subscriptions)
 
-                DebugLogger.shared.debug("Capture complete — element=\(element != nil), anchor=\(self.insertionAnchor), selection=\(self.initialSelectionLength), capability=\(cap)", source: "StreamingInsertion")
-                self.state = .streaming
-                DebugLogger.shared.info("Transitioning to .streaming", source: "StreamingInsertion")
+            // Observe IM → App notifications
+            let clientDeactivatedObserver = DistributedNotificationCenter.default().addObserver(
+                forName: FluidVoiceIMIPC.clientDeactivated,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.state == .streaming else { return }
+                self.splitSession(lastFullTranscription: self.lastFullTranscription)
+            }
+            imObservers.append(clientDeactivatedObserver)
 
-                // Subscribe AFTER capture completes so we have a valid target element
-                partialTranscription
-                    .removeDuplicates()
-                    .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
-                    .sink { [weak self] newText in
-                        guard let self, self.state == .streaming else { return }
-                        self.handlePartialUpdate(newText)
+            let secureFieldObserver = DistributedNotificationCenter.default().addObserver(
+                forName: FluidVoiceIMIPC.secureFieldDetected,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.state == .streaming else { return }
+                self.pauseInsertion()
+            }
+            imObservers.append(secureFieldObserver)
+
+            let secureFieldClearedObserver = DistributedNotificationCenter.default().addObserver(
+                forName: FluidVoiceIMIPC.secureFieldCleared,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.state == .streaming else { return }
+                self.resumeInsertion()
+            }
+            imObservers.append(secureFieldClearedObserver)
+        } else {
+            // TypingService backend: capture target element and probe capability on a background thread,
+            // then subscribe to partial transcription updates on MainActor.
+            let typingService = self.typingService
+            self.captureTask = Task.detached { [weak self] in
+                let element = typingService.getFocusedTextElement()
+                let insertionPoint = element.flatMap { typingService.getInsertionPoint(for: $0) }
+                let cap = element.flatMap { typingService.probeStreamingCapability(for: $0) } ?? .cgEventOnly
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.state == .preparing else { return }
+
+                    self.targetElement = element
+                    self.insertionAnchor = insertionPoint?.location ?? 0
+                    self.initialSelectionLength = insertionPoint?.length ?? 0
+                    self.capability = cap
+
+                    DebugLogger.shared.debug("Capture complete — element=\(element != nil), anchor=\(self.insertionAnchor), selection=\(self.initialSelectionLength), capability=\(cap)", source: "StreamingInsertion")
+                    self.state = .streaming
+                    DebugLogger.shared.info("Transitioning to .streaming", source: "StreamingInsertion")
+
+                    // Subscribe AFTER capture completes so we have a valid target element
+                    partialTranscription
+                        .removeDuplicates()
+                        .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+                        .sink { [weak self] newText in
+                            guard let self, self.state == .streaming else { return }
+                            self.handlePartialUpdate(newText)
+                        }
+                        .store(in: &self.subscriptions)
+
+                    self.captureTask = nil
+
+                    // Drain any text that arrived while we were preparing
+                    if let pending = self.pendingText {
+                        self.pendingText = nil
+                        DebugLogger.shared.debug("Draining buffered text from preparing phase", source: "StreamingInsertion")
+                        self.handlePartialUpdate(pending)
                     }
-                    .store(in: &self.subscriptions)
-
-                self.captureTask = nil
-
-                // Drain any text that arrived while we were preparing
-                if let pending = self.pendingText {
-                    self.pendingText = nil
-                    DebugLogger.shared.debug("Draining buffered text from preparing phase", source: "StreamingInsertion")
-                    self.handlePartialUpdate(pending)
                 }
             }
         }
@@ -187,6 +255,16 @@ final class StreamingInsertionService: ObservableObject {
         audioLevelSubscription?.cancel()
         audioLevelSubscription = nil
         silenceStart = nil
+
+        if backend == .inputMethod {
+            removeIMObservers()
+            let finalText = desiredText
+            writeIMState([FluidVoiceIMIPC.keyFinalText: finalText])
+            postIMNotification(FluidVoiceIMIPC.dictationStopped)
+            DebugLogger.shared.info("stop() complete (IM backend) — returning \(finalText.count) characters", source: "StreamingInsertion")
+            // State stays at .finalizing — caller calls reset() after finalization (same as .typingService path)
+            return finalText
+        }
 
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
@@ -282,6 +360,18 @@ final class StreamingInsertionService: ObservableObject {
         audioLevelSubscription = nil
         silenceStart = nil
 
+        if backend == .inputMethod {
+            removeIMObservers()
+            postIMNotification(FluidVoiceIMIPC.dictationCancelled)
+            // Clean up sentence pipeline (if active) before resetting
+            if let pipeline = sentencePipeline {
+                await pipeline.reset()
+            }
+            DebugLogger.shared.info("cancel() complete (IM backend) — resetting", source: "StreamingInsertion")
+            reset()
+            return
+        }
+
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
             DebugLogger.shared.debug("Awaiting in-flight insertion task before cancellation cleanup", source: "StreamingInsertion")
@@ -357,6 +447,28 @@ final class StreamingInsertionService: ObservableObject {
 
         lastFullTranscription = newText
 
+        if backend == .inputMethod {
+            // IM backend: route through pipeline if sentenceAI, otherwise write directly
+            if mode == .sentenceAI, let pipeline = sentencePipeline {
+                Task { [weak self] in
+                    await pipeline.feedTranscription(newText)
+                    let pipelineText = await pipeline.getFullText()
+                    await MainActor.run { [weak self] in
+                        guard let self, self.state == .streaming || self.state == .finalizing else { return }
+                        self.handlePipelineTextUpdateViaIM(pipelineText)
+                    }
+                }
+            } else {
+                let segmentText = extractSegmentText(from: newText)
+                guard segmentText != desiredText else { return }
+                desiredText = segmentText
+                appliedText = segmentText  // trust that IM applied it
+                writeIMState([FluidVoiceIMIPC.keyPartialText: segmentText])
+                postIMNotification(FluidVoiceIMIPC.transcriptionUpdated)
+            }
+            return
+        }
+
         // In sentenceAI mode, route through the pipeline
         if mode == .sentenceAI, let pipeline = sentencePipeline {
             Task { [weak self] in
@@ -408,6 +520,25 @@ final class StreamingInsertionService: ObservableObject {
         }
 
         executeInsertion(segmentText)
+    }
+
+    /// IM-backend variant: writes pipeline text to plist instead of executing AX/CGEvent insertion.
+    private func handlePipelineTextUpdateViaIM(_ pipelineFullText: String) {
+        guard state == .streaming || state == .finalizing else { return }
+
+        let segmentText = extractSegmentText(from: pipelineFullText)
+        guard segmentText != desiredText else { return }
+
+        desiredText = segmentText
+        appliedText = segmentText  // trust that IM applied it
+
+        guard !insertionPaused else {
+            pendingText = lastFullTranscription
+            return
+        }
+
+        writeIMState([FluidVoiceIMIPC.keyPartialText: segmentText])
+        postIMNotification(FluidVoiceIMIPC.transcriptionUpdated)
     }
 
     /// Extract segment text from full text by removing the committed prefix.
@@ -693,7 +824,68 @@ final class StreamingInsertionService: ObservableObject {
             }
         }
 
+        // For IM backend: notify the IM to commit current marked text and start new segment
+        if backend == .inputMethod {
+            let currentSegment = extractSegmentText(from: lastFullTranscription)
+            commitSegmentViaIM(currentSegment, remainingPartial: "")
+            needsRecapture = false // IM doesn't need AX recapture
+        }
+
         DebugLogger.shared.info("Split #\(committedSegmentCount) complete — will recapture on next insertion", source: "StreamingInsertion")
+    }
+
+    // MARK: - Input Method Backend
+
+    private func detectInsertionBackend() -> InsertionBackend {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return .typingService
+        }
+        guard let sourceIDPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+            return .typingService
+        }
+        let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDPtr).takeUnretainedValue() as String
+        if sourceID.contains(FluidVoiceIMIPC.imInputSourceID) {
+            return .inputMethod
+        }
+        return .typingService
+    }
+
+    private func writeIMState(_ updates: [String: Any]) {
+        var state: [String: Any] = [
+            FluidVoiceIMIPC.keyTimestamp: Date().timeIntervalSinceReferenceDate,
+        ]
+        for (key, value) in updates {
+            state[key] = value
+        }
+        (state as NSDictionary).write(toFile: FluidVoiceIMIPC.plistPath, atomically: true)
+    }
+
+    private func postIMNotification(_ name: Notification.Name) {
+        DistributedNotificationCenter.default().postNotificationName(
+            name,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    private func commitSegmentViaIM(_ commitText: String, remainingPartial: String) {
+        writeIMState([
+            FluidVoiceIMIPC.keyCommitText: commitText,
+            FluidVoiceIMIPC.keyPartialText: remainingPartial,
+        ])
+        postIMNotification(FluidVoiceIMIPC.segmentCommit)
+    }
+
+    private func removeIMObservers() {
+        for observer in imObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        imObservers.removeAll()
+    }
+
+    private func clearIMPlist() {
+        try? FileManager.default.removeItem(atPath: FluidVoiceIMIPC.plistPath)
     }
 
     func reset() {
@@ -706,6 +898,10 @@ final class StreamingInsertionService: ObservableObject {
         subscriptions.removeAll()
         audioLevelSubscription?.cancel()
         audioLevelSubscription = nil
+        removeIMObservers()
+        if backend == .inputMethod {
+            clearIMPlist()
+        }
 
         state = .idle
         desiredText = ""
@@ -727,6 +923,7 @@ final class StreamingInsertionService: ObservableObject {
         lastSplitTime = nil
         lastFullTranscription = ""
         mode = .raw
+        backend = .typingService
         // Fire-and-forget pipeline reset (safety net — explicit stop/cancel paths await this)
         if let pipeline = sentencePipeline {
             Task { await pipeline.reset() }
