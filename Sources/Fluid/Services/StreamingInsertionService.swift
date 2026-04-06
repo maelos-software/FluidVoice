@@ -45,8 +45,10 @@ final class StreamingInsertionService: ObservableObject {
     private var consecutiveFailures: Int = 0
     private var lastInsertionTime: Date?
     private var insertionPaused: Bool = false
+    private(set) var wasPaused: Bool = false
     private let minimumInsertionInterval: TimeInterval = 0.15
     private var captureTask: Task<Void, Never>?
+    private var throttleDrainScheduled: Bool = false
 
     // MARK: - Session splitting (interference detection)
     private(set) var committedPrefix: String = ""
@@ -72,11 +74,11 @@ final class StreamingInsertionService: ObservableObject {
         audioLevelPublisher: AnyPublisher<CGFloat, Never>? = nil
     ) {
         guard state == .idle else {
-            print("[StreamingInsertion] start() called but state is \(state), ignoring")
+            DebugLogger.shared.warning("start() called but state is \(state), ignoring", source: "StreamingInsertion")
             return
         }
 
-        print("[StreamingInsertion] Starting — transitioning to .preparing, mode=\(mode)")
+        DebugLogger.shared.info("Starting — transitioning to .preparing, mode=\(mode)", source: "StreamingInsertion")
         state = .preparing
         desiredText = ""
         appliedText = ""
@@ -135,9 +137,9 @@ final class StreamingInsertionService: ObservableObject {
                 self.initialSelectionLength = insertionPoint?.length ?? 0
                 self.capability = cap
 
-                print("[StreamingInsertion] Capture complete — element=\(element != nil), anchor=\(self.insertionAnchor), selection=\(self.initialSelectionLength), capability=\(cap)")
+                DebugLogger.shared.debug("Capture complete — element=\(element != nil), anchor=\(self.insertionAnchor), selection=\(self.initialSelectionLength), capability=\(cap)", source: "StreamingInsertion")
                 self.state = .streaming
-                print("[StreamingInsertion] Transitioning to .streaming")
+                DebugLogger.shared.info("Transitioning to .streaming", source: "StreamingInsertion")
 
                 // Subscribe AFTER capture completes so we have a valid target element
                 partialTranscription
@@ -154,7 +156,7 @@ final class StreamingInsertionService: ObservableObject {
                 // Drain any text that arrived while we were preparing
                 if let pending = self.pendingText {
                     self.pendingText = nil
-                    print("[StreamingInsertion] Draining buffered text from preparing phase")
+                    DebugLogger.shared.debug("Draining buffered text from preparing phase", source: "StreamingInsertion")
                     self.handlePartialUpdate(pending)
                 }
             }
@@ -164,21 +166,21 @@ final class StreamingInsertionService: ObservableObject {
     func stop() async -> String {
         guard state == .streaming || state == .preparing else {
             if state == .idle {
-                print("[StreamingInsertion] stop() called while idle, returning empty")
+                DebugLogger.shared.debug("stop() called while idle, returning empty", source: "StreamingInsertion")
                 return ""
             }
-            print("[StreamingInsertion] stop() called in state \(state), returning current appliedText")
+            DebugLogger.shared.warning("stop() called in state \(state), returning current appliedText", source: "StreamingInsertion")
             return appliedText
         }
 
         if state == .preparing {
-            print("[StreamingInsertion] stop() during preparing — cancelling capture and resetting")
+            DebugLogger.shared.info("stop() during preparing — cancelling capture and resetting", source: "StreamingInsertion")
             captureTask?.cancel()
             reset()
             return ""
         }
 
-        print("[StreamingInsertion] Transitioning to .finalizing")
+        DebugLogger.shared.info("Transitioning to .finalizing", source: "StreamingInsertion")
         state = .finalizing
         subscriptions.removeAll()
         audioLevelSubscription?.cancel()
@@ -187,13 +189,13 @@ final class StreamingInsertionService: ObservableObject {
 
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
-            print("[StreamingInsertion] Awaiting in-flight insertion task")
+            DebugLogger.shared.debug("Awaiting in-flight insertion task", source: "StreamingInsertion")
             await task.value
         }
 
         // Drain any remaining pending text
         if let pending = pendingText {
-            print("[StreamingInsertion] Draining pending text during finalization")
+            DebugLogger.shared.debug("Draining pending text during finalization", source: "StreamingInsertion")
             pendingText = nil
             handlePartialUpdate(pending)
             if let task = insertionTask {
@@ -202,13 +204,13 @@ final class StreamingInsertionService: ObservableObject {
         }
 
         let result = appliedText
-        print("[StreamingInsertion] stop() complete — returning \(result.count) characters")
+        DebugLogger.shared.info("stop() complete — returning \(result.count) characters", source: "StreamingInsertion")
         return result
     }
 
     func replaceAllInsertedText(with finalText: String) async {
         guard state == .finalizing else {
-            print("[StreamingInsertion] replaceAllInsertedText called but state is \(state), ignoring")
+            DebugLogger.shared.warning("replaceAllInsertedText called but state is \(state), ignoring", source: "StreamingInsertion")
             return
         }
 
@@ -221,7 +223,7 @@ final class StreamingInsertionService: ObservableObject {
 
         if currentApplied.isEmpty {
             // Nothing was inserted yet — just insert the final text
-            print("[StreamingInsertion] replaceAllInsertedText — no prior text, inserting directly")
+            DebugLogger.shared.debug("replaceAllInsertedText — no prior text, inserting directly", source: "StreamingInsertion")
             await withCheckedContinuation { continuation in
                 Task.detached {
                     _ = typingService.streamingInsertText(finalText, targetPID: targetPID)
@@ -237,7 +239,7 @@ final class StreamingInsertionService: ObservableObject {
         let replaceLength = (currentApplied as NSString).length
         let range = CFRange(location: insertionAnchor, length: replaceLength)
 
-        print("[StreamingInsertion] replaceAllInsertedText — replacing \(replaceLength) UTF-16 units at anchor \(insertionAnchor)")
+        DebugLogger.shared.debug("replaceAllInsertedText — replacing \(replaceLength) UTF-16 units at anchor \(insertionAnchor)", source: "StreamingInsertion")
 
         await withCheckedContinuation { continuation in
             Task.detached {
@@ -256,23 +258,23 @@ final class StreamingInsertionService: ObservableObject {
 
         appliedText = finalText
         desiredText = finalText
-        print("[StreamingInsertion] replaceAllInsertedText complete")
+        DebugLogger.shared.debug("replaceAllInsertedText complete", source: "StreamingInsertion")
     }
 
     func cancel() async {
         guard state == .streaming || state == .preparing else {
-            print("[StreamingInsertion] cancel() called in state \(state), ignoring")
+            DebugLogger.shared.warning("cancel() called in state \(state), ignoring", source: "StreamingInsertion")
             return
         }
 
         if state == .preparing {
-            print("[StreamingInsertion] cancel() during preparing — cancelling capture and resetting")
+            DebugLogger.shared.info("cancel() during preparing — cancelling capture and resetting", source: "StreamingInsertion")
             captureTask?.cancel()
             reset()
             return
         }
 
-        print("[StreamingInsertion] Transitioning to .cancelling")
+        DebugLogger.shared.info("Transitioning to .cancelling", source: "StreamingInsertion")
         state = .cancelling
         subscriptions.removeAll()
         audioLevelSubscription?.cancel()
@@ -281,7 +283,7 @@ final class StreamingInsertionService: ObservableObject {
 
         // Wait for any in-flight insertion to complete
         if let task = insertionTask {
-            print("[StreamingInsertion] Awaiting in-flight insertion task before cancellation cleanup")
+            DebugLogger.shared.debug("Awaiting in-flight insertion task before cancellation cleanup", source: "StreamingInsertion")
             await task.value
         }
 
@@ -295,7 +297,7 @@ final class StreamingInsertionService: ObservableObject {
             let capability = self.capability
             let removeLength = (textToRemove as NSString).length
 
-            print("[StreamingInsertion] Removing \(removeLength) UTF-16 units of streamed text")
+            DebugLogger.shared.debug("Removing \(removeLength) UTF-16 units of streamed text", source: "StreamingInsertion")
 
             await withCheckedContinuation { continuation in
                 Task.detached {
@@ -315,17 +317,18 @@ final class StreamingInsertionService: ObservableObject {
         if let pipeline = sentencePipeline {
             await pipeline.reset()
         }
-        print("[StreamingInsertion] cancel() complete — resetting")
+        DebugLogger.shared.info("cancel() complete — resetting", source: "StreamingInsertion")
         reset()
     }
 
     func pauseInsertion() {
-        print("[StreamingInsertion] Pausing insertion")
+        DebugLogger.shared.info("Pausing insertion", source: "StreamingInsertion")
         insertionPaused = true
+        wasPaused = true
     }
 
     func resumeInsertion() {
-        print("[StreamingInsertion] Resuming insertion")
+        DebugLogger.shared.info("Resuming insertion", source: "StreamingInsertion")
         insertionPaused = false
 
         // Drain any text that accumulated while paused — always route through handlePartialUpdate
@@ -345,7 +348,7 @@ final class StreamingInsertionService: ObservableObject {
         // Buffer text if we're still preparing
         if state == .preparing {
             pendingText = newText
-            print("[StreamingInsertion] Buffering text during preparing phase (\(newText.count) chars)")
+            DebugLogger.shared.debug("Buffering text during preparing phase (\(newText.count) chars)", source: "StreamingInsertion")
             return
         }
 
@@ -450,10 +453,14 @@ final class StreamingInsertionService: ObservableObject {
 
     /// Schedule a delayed drain so throttled text is never dropped.
     private func scheduleThrottledDrain() {
+        guard !throttleDrainScheduled else { return }
+        throttleDrainScheduled = true
         let interval = minimumInsertionInterval
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-            guard let self, self.state == .streaming || self.state == .finalizing else { return }
+            guard let self else { return }
+            self.throttleDrainScheduled = false
+            guard self.state == .streaming || self.state == .finalizing else { return }
             if let pending = self.pendingText {
                 self.pendingText = nil
                 self.handlePartialUpdate(pending)
@@ -520,7 +527,7 @@ final class StreamingInsertionService: ObservableObject {
                     self.insertionAnchor = currentAnchor
                     self.capability = newCap
                     self.needsRecapture = false
-                    print("[StreamingInsertion] Recaptured target — anchor=\(currentAnchor), capability=\(newCap)")
+                    DebugLogger.shared.debug("Recaptured target — anchor=\(currentAnchor), capability=\(newCap)", source: "StreamingInsertion")
                 }
             }
 
@@ -573,7 +580,7 @@ final class StreamingInsertionService: ObservableObject {
                 if drifted || hasSelection {
                     await MainActor.run { [weak self] in
                         guard let self else { return }
-                        print("[StreamingInsertion] Interference detected — cursor drifted=\(drifted), hasSelection=\(hasSelection)")
+                        DebugLogger.shared.warning("Interference detected — cursor drifted=\(drifted), hasSelection=\(hasSelection)", source: "StreamingInsertion")
                         self.splitSession(lastFullTranscription: lastFullTranscription)
                         self.insertionTask = nil
                         if let pending = self.pendingText ?? Optional(lastFullTranscription) {
@@ -603,7 +610,7 @@ final class StreamingInsertionService: ObservableObject {
                 } else {
                     // Fallback: backspace then retype
                     let backspaced = typingService.streamingSendBackspaces(count: range.length, targetPID: targetPID)
-                    let inserted = typingService.streamingInsertText(textToInsert, targetPID: targetPID)
+                    let inserted = backspaced ? typingService.streamingInsertText(textToInsert, targetPID: targetPID) : false
                     success = backspaced && inserted
                 }
             }
@@ -617,12 +624,13 @@ final class StreamingInsertionService: ObservableObject {
                     self.consecutiveFailures = 0
                 } else {
                     self.consecutiveFailures += 1
-                    print("[StreamingInsertion] Insertion failed (consecutive: \(self.consecutiveFailures))")
+                    DebugLogger.shared.warning("Insertion failed (consecutive: \(self.consecutiveFailures))", source: "StreamingInsertion")
 
                     // Downgrade capability after repeated failures
                     if self.consecutiveFailures >= 3 {
+                        let failureCount = self.consecutiveFailures
                         if self.capability == .axSelectAndReplace {
-                            print("[StreamingInsertion] Downgrading capability: axSelectAndReplace → axValueRewrite")
+                            DebugLogger.shared.warning("Downgrading capability: axSelectAndReplace → axValueRewrite", source: "StreamingInsertion")
                             let fromCap = AnalyticsStreamingCapability(from: self.capability)
                             self.capability = .axValueRewrite
                             AnalyticsService.shared.capture(
@@ -630,10 +638,11 @@ final class StreamingInsertionService: ObservableObject {
                                 properties: [
                                     "from_capability": fromCap.rawValue,
                                     "to_capability": AnalyticsStreamingCapability(from: self.capability).rawValue,
+                                    "failure_count": failureCount,
                                 ]
                             )
                         } else if self.capability == .axValueRewrite {
-                            print("[StreamingInsertion] Downgrading capability: axValueRewrite → cgEventOnly")
+                            DebugLogger.shared.warning("Downgrading capability: axValueRewrite → cgEventOnly", source: "StreamingInsertion")
                             let fromCap = AnalyticsStreamingCapability(from: self.capability)
                             self.capability = .cgEventOnly
                             AnalyticsService.shared.capture(
@@ -641,6 +650,7 @@ final class StreamingInsertionService: ObservableObject {
                                 properties: [
                                     "from_capability": fromCap.rawValue,
                                     "to_capability": AnalyticsStreamingCapability(from: self.capability).rawValue,
+                                    "failure_count": failureCount,
                                 ]
                             )
                         }
@@ -663,7 +673,7 @@ final class StreamingInsertionService: ObservableObject {
     private func splitSession(lastFullTranscription: String) {
         guard state == .streaming else { return }
 
-        print("[StreamingInsertion] Splitting session — interference detected, committing prefix (\(lastFullTranscription.count) chars)")
+        DebugLogger.shared.info("Splitting session — interference detected, committing prefix (\(lastFullTranscription.count) chars)", source: "StreamingInsertion")
         committedPrefix = lastFullTranscription
         committedSegmentCount += 1
 
@@ -682,11 +692,11 @@ final class StreamingInsertionService: ObservableObject {
             }
         }
 
-        print("[StreamingInsertion] Split #\(committedSegmentCount) complete — will recapture on next insertion")
+        DebugLogger.shared.info("Split #\(committedSegmentCount) complete — will recapture on next insertion", source: "StreamingInsertion")
     }
 
     func reset() {
-        print("[StreamingInsertion] Resetting all state to idle")
+        DebugLogger.shared.info("Resetting all state to idle", source: "StreamingInsertion")
 
         captureTask?.cancel()
         captureTask = nil
@@ -708,6 +718,8 @@ final class StreamingInsertionService: ObservableObject {
         consecutiveFailures = 0
         lastInsertionTime = nil
         insertionPaused = false
+        wasPaused = false
+        throttleDrainScheduled = false
         committedPrefix = ""
         committedSegmentCount = 0
         needsRecapture = false

@@ -168,19 +168,21 @@ actor SentencePipelineService {
         guard pendingTrimmed.count >= self.config.minSentenceLengthChars else { return }
 
         DebugLogger.shared.debug(
-            "SentencePipeline: silence \(String(format: "%.1f", seconds))s — force-committing pending (\(pendingTrimmed.count) chars)",
+            "SentencePipeline: silence \(String(format: "%.1f", seconds))s — force-committing \(self.pendingSegments.count) pending segment(s) (\(pendingTrimmed.count) chars)",
             source: "SentencePipeline"
         )
 
-        let utf16Offset = self.computeCurrentUTF16Offset()
-        let sentence = Sentence(
-            rawText: pendingText,
-            enhancedText: nil,
-            state: .pendingEnhancement,
-            utf16Offset: utf16Offset,
-            utf16Length: pendingText.utf16.count
-        )
-        self.committedSentences.append(sentence)
+        for segment in self.pendingSegments {
+            let utf16Offset = self.computeCurrentUTF16Offset()
+            let sentence = Sentence(
+                rawText: segment.text,
+                enhancedText: nil,
+                state: .pendingEnhancement,
+                utf16Offset: utf16Offset,
+                utf16Length: segment.text.utf16.count
+            )
+            self.committedSentences.append(sentence)
+        }
         self.pendingSegments = []
         self.processNextPendingSentence()
     }
@@ -281,6 +283,7 @@ actor SentencePipelineService {
     // MARK: - Private: LLM Enhancement
 
     private func processNextPendingSentence() {
+        guard self.isActive else { return }
         guard self.activeLLMTasks < self.config.maxConcurrentLLMCalls else { return }
 
         // Find first committed sentence with .pendingEnhancement

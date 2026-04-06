@@ -1987,6 +1987,8 @@ struct ContentView: View {
                     "ai_correction_applied": false,
                     "was_cancelled": true,
                     "session_split_count": self.appServices.streamingInsertion.splitCount,
+                    "insertion_method": AnalyticsStreamingCapability(from: self.appServices.streamingInsertion.currentCapability).rawValue,
+                    "was_paused": self.appServices.streamingInsertion.wasPaused,
                 ]
             )
             self.streamingDictationStartTime = nil
@@ -2179,6 +2181,8 @@ struct ContentView: View {
                 "capability": AnalyticsStreamingCapability(
                     from: self.appServices.streamingInsertion.currentCapability
                 ).rawValue,
+                "insertion_method": AnalyticsStreamingCapability(from: self.appServices.streamingInsertion.currentCapability).rawValue,
+                "was_paused": self.appServices.streamingInsertion.wasPaused,
             ]
         )
         self.streamingDictationStartTime = nil
