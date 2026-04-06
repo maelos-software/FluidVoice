@@ -22,6 +22,12 @@ enum AnalyticsEvent: String {
     // Write/Rewrite
     case rewriteRunCompleted = "rewrite_run_completed"
 
+    // Streaming dictation
+    case streamingDictationStarted = "streaming_dictation_started"
+    case streamingDictationCompleted = "streaming_dictation_completed"
+    case streamingSentenceEnhanced = "streaming_sentence_enhanced"
+    case streamingDictationFallback = "streaming_dictation_fallback"
+
     // Meeting transcription
     case meetingTranscriptionCompleted = "meeting_transcription_completed"
 
@@ -43,6 +49,20 @@ enum AnalyticsOutputMethod: String {
     case typed
     case clipboard
     case historyOnly = "history_only"
+}
+
+enum AnalyticsStreamingCapability: String {
+    case axSelectReplace = "ax_select_replace"
+    case axValueRewrite = "ax_value_rewrite"
+    case cgEventOnly = "cg_event_only"
+
+    init(from capability: TypingService.StreamingCapability) {
+        switch capability {
+        case .axSelectAndReplace: self = .axSelectReplace
+        case .axValueRewrite: self = .axValueRewrite
+        case .cgEventOnly: self = .cgEventOnly
+        }
+    }
 }
 
 enum AnalyticsErrorDomain: String {

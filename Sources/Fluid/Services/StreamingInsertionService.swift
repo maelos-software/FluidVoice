@@ -56,6 +56,7 @@ final class StreamingInsertionService: ObservableObject {
     private var lastFullTranscription: String = ""
     private let cursorDriftTolerance: Int = 4
     var splitCount: Int { committedSegmentCount }
+    var currentCapability: TypingService.StreamingCapability { capability }
 
     init(typingService: TypingService) {
         self.typingService = typingService
@@ -622,10 +623,26 @@ final class StreamingInsertionService: ObservableObject {
                     if self.consecutiveFailures >= 3 {
                         if self.capability == .axSelectAndReplace {
                             print("[StreamingInsertion] Downgrading capability: axSelectAndReplace → axValueRewrite")
+                            let fromCap = AnalyticsStreamingCapability(from: self.capability)
                             self.capability = .axValueRewrite
+                            AnalyticsService.shared.capture(
+                                .streamingDictationFallback,
+                                properties: [
+                                    "from_capability": fromCap.rawValue,
+                                    "to_capability": AnalyticsStreamingCapability(from: self.capability).rawValue,
+                                ]
+                            )
                         } else if self.capability == .axValueRewrite {
                             print("[StreamingInsertion] Downgrading capability: axValueRewrite → cgEventOnly")
+                            let fromCap = AnalyticsStreamingCapability(from: self.capability)
                             self.capability = .cgEventOnly
+                            AnalyticsService.shared.capture(
+                                .streamingDictationFallback,
+                                properties: [
+                                    "from_capability": fromCap.rawValue,
+                                    "to_capability": AnalyticsStreamingCapability(from: self.capability).rawValue,
+                                ]
+                            )
                         }
                         self.consecutiveFailures = 0
                     }

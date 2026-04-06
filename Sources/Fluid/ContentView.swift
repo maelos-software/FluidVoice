@@ -89,6 +89,7 @@ struct ContentView: View {
     @State private var promptModeOverrideText: String? // System prompt text to use when in prompt mode
     @State private var activeDictationShortcutSlot: SettingsStore.DictationShortcutSlot? = nil
     @State private var activeRecordingMode: ActiveRecordingMode = .none
+    @State private var streamingDictationStartTime: Date? = nil
     @State private var isRecordingShortcut = false
     @State private var isRecordingPromptModeShortcut = false
     @State private var isRecordingCommandModeShortcut = false
@@ -1971,6 +1972,24 @@ struct ContentView: View {
             await self.appServices.streamingInsertion.replaceAllInsertedText(with: "")
             NotchOverlayManager.shared.updateTranscriptionText("")
             self.menuBarManager.setProcessing(false)
+            let emptyDuration: Double
+            if let startTime = self.streamingDictationStartTime {
+                emptyDuration = Date().timeIntervalSince(startTime)
+            } else {
+                emptyDuration = 0
+            }
+            AnalyticsService.shared.capture(
+                .streamingDictationCompleted,
+                properties: [
+                    "dictation_style": effectiveStyle.rawValue,
+                    "total_duration_bucket": AnalyticsBuckets.bucketSeconds(emptyDuration),
+                    "final_word_count_bucket": AnalyticsBuckets.bucketWords(0),
+                    "ai_correction_applied": false,
+                    "was_cancelled": true,
+                    "session_split_count": self.appServices.streamingInsertion.splitCount,
+                ]
+            )
+            self.streamingDictationStartTime = nil
             self.appServices.streamingInsertion.reset()
             return
         }
@@ -2141,7 +2160,30 @@ struct ContentView: View {
             )
         }
 
-        // 10. Reset streaming service for next session
+        // 10. Streaming dictation completed analytics
+        let durationSeconds: Double
+        if let startTime = self.streamingDictationStartTime {
+            durationSeconds = Date().timeIntervalSince(startTime)
+        } else {
+            durationSeconds = 0
+        }
+        AnalyticsService.shared.capture(
+            .streamingDictationCompleted,
+            properties: [
+                "dictation_style": effectiveStyle.rawValue,
+                "total_duration_bucket": AnalyticsBuckets.bucketSeconds(durationSeconds),
+                "final_word_count_bucket": AnalyticsBuckets.bucketWords(AnalyticsBuckets.wordCount(in: finalText)),
+                "ai_correction_applied": shouldUseAI && segmentFinalText != finalText,
+                "was_cancelled": false,
+                "session_split_count": self.appServices.streamingInsertion.splitCount,
+                "capability": AnalyticsStreamingCapability(
+                    from: self.appServices.streamingInsertion.currentCapability
+                ).rawValue,
+            ]
+        )
+        self.streamingDictationStartTime = nil
+
+        // 11. Reset streaming service for next session
         self.appServices.streamingInsertion.reset()
 
         NotchOverlayManager.shared.hide()
@@ -2521,6 +2563,14 @@ struct ContentView: View {
                     mode: insertionMode,
                     sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
                     audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
+                )
+                self.streamingDictationStartTime = Date()
+                AnalyticsService.shared.capture(
+                    .streamingDictationStarted,
+                    properties: [
+                        "dictation_style": style.rawValue,
+                        "speech_model": SettingsStore.shared.selectedSpeechModel.rawValue,
+                    ]
                 )
             }
         }
@@ -3070,6 +3120,14 @@ extension ContentView {
                     mode: insertionMode,
                     sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
                     audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
+                )
+                self.streamingDictationStartTime = Date()
+                AnalyticsService.shared.capture(
+                    .streamingDictationStarted,
+                    properties: [
+                        "dictation_style": style.rawValue,
+                        "speech_model": SettingsStore.shared.selectedSpeechModel.rawValue,
+                    ]
                 )
             }
         }

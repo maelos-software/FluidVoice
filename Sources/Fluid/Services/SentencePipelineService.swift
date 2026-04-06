@@ -302,6 +302,7 @@ actor SentencePipelineService {
 
     private func enhanceSentence(id: UUID, rawText: String) async {
         let enhancedText: String
+        let llmStartTime = Date()
 
         do {
             enhancedText = try await self.callLLM(rawText: rawText)
@@ -313,6 +314,8 @@ actor SentencePipelineService {
             // Fallback: use raw text on failure
             enhancedText = rawText
         }
+
+        let llmLatencyMs = Date().timeIntervalSince(llmStartTime) * 1000
 
         // Apply result
         guard let index = self.committedSentences.firstIndex(where: { $0.id == id }) else {
@@ -332,6 +335,20 @@ actor SentencePipelineService {
             "SentencePipeline: enhanced sentence \(id.uuidString.prefix(8)): \"\(rawText.prefix(30))…\" → \"\(enhancedText.prefix(30))…\"",
             source: "SentencePipeline"
         )
+
+        // Analytics: per-sentence enhancement event (dispatch to MainActor for AnalyticsService)
+        let sentenceWordCount = AnalyticsBuckets.wordCount(in: rawText)
+        let wordBucket = AnalyticsBuckets.bucketWords(sentenceWordCount)
+        let latencyBucket = AnalyticsBuckets.bucketMs(llmLatencyMs)
+        Task { @MainActor in
+            AnalyticsService.shared.capture(
+                .streamingSentenceEnhanced,
+                properties: [
+                    "sentence_word_count_bucket": wordBucket,
+                    "llm_latency_bucket": latencyBucket,
+                ]
+            )
+        }
 
         // Notify caller with full reconstructed text
         let fullText = self.getFullText()
