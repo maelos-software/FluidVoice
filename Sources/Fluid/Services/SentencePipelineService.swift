@@ -48,6 +48,8 @@ actor SentencePipelineService {
     /// Callback with full reconstructed text whenever a sentence is enhanced.
     /// The caller (StreamingInsertionService) should dispatch to `@MainActor` inside the callback.
     private var onSentenceEnhanced: (@Sendable (String) -> Void)?
+    /// Optional system prompt override (e.g., from prompt mode). When set, overrides the default dictation prompt.
+    private var overrideSystemPrompt: String?
 
     // MARK: - Init
 
@@ -59,13 +61,14 @@ actor SentencePipelineService {
 
     /// Begin a sentence pipeline session.
     /// - Parameter onSentenceEnhanced: Called with the full reconstructed text whenever a sentence finishes enhancement.
-    func start(onSentenceEnhanced: @escaping @Sendable (String) -> Void) {
+    func start(overrideSystemPrompt: String? = nil, onSentenceEnhanced: @escaping @Sendable (String) -> Void) {
         self.isActive = true
         self.committedSentences = []
         self.pendingSegments = []
         self.lastFullText = ""
         self.activeLLMTasks = 0
         self.cancelAllLLMTasks()
+        self.overrideSystemPrompt = overrideSystemPrompt
         self.onSentenceEnhanced = onSentenceEnhanced
         DebugLogger.shared.debug("SentencePipeline: started", source: "SentencePipeline")
     }
@@ -364,7 +367,8 @@ actor SentencePipelineService {
     /// Build and execute an LLM call using the same patterns as ContentView/RewriteModeService.
     private func callLLM(rawText: String) async throws -> String {
         // Read current settings from MainActor-isolated SettingsStore
-        let (systemPrompt, model, baseURL, apiKey, extraParams, isReasoningModel) = await self.resolveLLMConfig()
+        let promptOverride = self.overrideSystemPrompt
+        let (systemPrompt, model, baseURL, apiKey, extraParams, isReasoningModel) = await self.resolveLLMConfig(overrideSystemPrompt: promptOverride)
 
         guard !model.isEmpty else {
             throw LLMError.invalidURL
@@ -396,7 +400,7 @@ actor SentencePipelineService {
     }
 
     /// Resolve LLM configuration from current settings.
-    private nonisolated func resolveLLMConfig() async -> (
+    private nonisolated func resolveLLMConfig(overrideSystemPrompt: String? = nil) async -> (
         systemPrompt: String,
         model: String,
         baseURL: String,
@@ -433,8 +437,8 @@ actor SentencePipelineService {
             let apiKey = settings.getAPIKey(for: derivedProviderKey)
                 ?? settings.providerAPIKeys[derivedProviderKey] ?? ""
 
-            // System prompt: use the effective dictation system prompt for the primary slot
-            let systemPrompt = settings.effectiveDictationSystemPrompt(for: .primary)
+            // System prompt: use override if provided (prompt mode), otherwise default dictation prompt
+            let systemPrompt = overrideSystemPrompt ?? settings.effectiveDictationSystemPrompt(for: .primary)
 
             // Reasoning model detection and extra parameters
             let isReasoning = settings.isReasoningModel(derivedModel)

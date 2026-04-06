@@ -71,7 +71,8 @@ final class StreamingInsertionService: ObservableObject {
         targetPID: pid_t?,
         mode: InsertionMode = .raw,
         sentencePipeline: SentencePipelineService? = nil,
-        audioLevelPublisher: AnyPublisher<CGFloat, Never>? = nil
+        audioLevelPublisher: AnyPublisher<CGFloat, Never>? = nil,
+        promptOverride: String? = nil
     ) {
         guard state == .idle else {
             DebugLogger.shared.warning("start() called but state is \(state), ignoring", source: "StreamingInsertion")
@@ -102,7 +103,7 @@ final class StreamingInsertionService: ObservableObject {
         if mode == .sentenceAI, let pipeline = sentencePipeline {
             self.sentencePipeline = pipeline
             Task { [weak self] in
-                await pipeline.start { [weak self] enhancedFullText in
+                await pipeline.start(overrideSystemPrompt: promptOverride) { [weak self] enhancedFullText in
                     // onSentenceEnhanced callback — dispatch to @MainActor for insertion
                     Task { @MainActor [weak self] in
                         guard let self, self.state == .streaming else { return }

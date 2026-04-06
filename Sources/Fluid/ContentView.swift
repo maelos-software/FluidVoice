@@ -3123,7 +3123,8 @@ extension ContentView {
                     targetPID: capturedPID,
                     mode: insertionMode,
                     sentencePipeline: insertionMode == .sentenceAI ? self.appServices.sentencePipeline : nil,
-                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil
+                    audioLevelPublisher: insertionMode == .sentenceAI ? self.asr.audioLevelPublisher : nil,
+                    promptOverride: self.promptModeOverrideText
                 )
                 self.streamingDictationStartTime = Date()
                 AnalyticsService.shared.capture(
